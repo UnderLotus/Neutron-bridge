@@ -774,6 +774,8 @@ func cmdHealthcheck(args []string, getenv func(string) string) error {
 		r := bufio.NewReader(conn)
 		line, rErr := r.ReadString('\n')
 		_, _ = io.WriteString(conn, tgt.quit)
+		// Drain the server's BYE/221 reply before closing so imapserver/smtp do not log broken pipe.
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, 4096))
 		_ = conn.Close()
 		if rErr != nil || strings.TrimSpace(line) == "" {
 			return fmt.Errorf("%s healthcheck (%s) greeting failed: %v", tgt.name, addr, rErr)

@@ -181,15 +181,22 @@ func TestCmdHealthcheckLiveListener(t *testing.T) {
 	}
 	defer ln.Close()
 
+	srvErr := make(chan error, 1)
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
+			srvErr <- err
 			return
 		}
 		defer c.Close()
 		_, _ = io.WriteString(c, "* OK ready\r\n")
-		buf := make([]byte, 64)
-		_, _ = c.Read(buf)
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil || !strings.Contains(line, "LOGOUT") {
+			srvErr <- err
+			return
+		}
+		_, err = io.WriteString(c, "* BYE logging out\r\nA1 OK done\r\n")
+		srvErr <- err
 	}()
 
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
@@ -200,6 +207,9 @@ func TestCmdHealthcheckLiveListener(t *testing.T) {
 	})
 	if err := cmdHealthcheck(nil, env); err != nil {
 		t.Fatalf("cmdHealthcheck live IMAP listener: %v", err)
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatalf("server write after LOGOUT failed (broken pipe): %v", err)
 	}
 	if err := cmdHealthcheck(nil, mapEnv(map[string]string{
 		"NEUTRON_BIND":         "127.0.0.1",
