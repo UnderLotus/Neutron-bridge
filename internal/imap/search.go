@@ -13,6 +13,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
+	gomessage "github.com/emersion/go-message"
 	gomail "github.com/emersion/go-message/mail"
 	"github.com/emersion/go-message/textproto"
 
@@ -174,26 +175,36 @@ func (s *session) matchCriteria(ctx context.Context, rm resolvedMsg, c *imap.Sea
 		return false, nil
 	}
 
-	var raw []byte
+	var mc *bridge.MessageContent
 	var decodedBody string
 	var decodedReady bool
-	loadRaw := func() ([]byte, error) {
-		if raw != nil {
-			return raw, nil
+	loadContent := func() (*bridge.MessageContent, error) {
+		if mc != nil {
+			return mc, nil
 		}
 		var err error
-		raw, err = s.account.FetchRawRFC822(ctx, rm.meta.ID)
-		return raw, err
+		mc, err = s.account.FetchMessage(ctx, rm.meta.ID)
+		return mc, err
+	}
+	loadHeaderBytes := func() ([]byte, error) {
+		c, err := loadContent()
+		if err != nil {
+			return nil, err
+		}
+		if c.FullRFC822 != nil {
+			return c.FullRFC822, nil
+		}
+		return c.HeaderBytes, nil
 	}
 	loadDecodedBody := func() (string, error) {
 		if decodedReady {
 			return decodedBody, nil
 		}
-		b, err := loadRaw()
+		c, err := loadContent()
 		if err != nil {
 			return "", err
 		}
-		decodedBody = strings.ToLower(extractDecodedBodyText(b))
+		decodedBody = strings.ToLower(extractDecodedTextFromContent(c))
 		decodedReady = true
 		return decodedBody, nil
 	}
@@ -227,7 +238,7 @@ func (s *session) matchCriteria(ctx context.Context, rm resolvedMsg, c *imap.Sea
 				return false, nil
 			}
 		default:
-			b, err := loadRaw()
+			b, err := loadHeaderBytes()
 			if err != nil {
 				return false, err
 			}
@@ -258,7 +269,7 @@ func (s *session) matchCriteria(ctx context.Context, rm resolvedMsg, c *imap.Sea
 		}
 	}
 	for _, needle := range c.Text {
-		b, err := loadRaw()
+		b, err := loadHeaderBytes()
 		if err != nil {
 			return false, err
 		}
@@ -309,6 +320,24 @@ func topHeaderText(raw []byte) string {
 		return string(raw[:idx])
 	}
 	return string(raw)
+}
+
+func extractDecodedTextFromContent(mc *bridge.MessageContent) string {
+	if mc == nil {
+		return ""
+	}
+	if mc.FullRFC822 != nil {
+		return extractDecodedBodyText(mc.FullRFC822)
+	}
+	ent, err := gomessage.Read(io.MultiReader(
+		bytes.NewReader(mc.TextHeaderBytes),
+		bytes.NewReader(mc.TextEncodedBody),
+	))
+	if err != nil {
+		return string(mc.TextEncodedBody)
+	}
+	b, _ := io.ReadAll(io.LimitReader(ent.Body, 4<<20))
+	return string(b)
 }
 
 func extractDecodedBodyText(raw []byte) string {

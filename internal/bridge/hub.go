@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ const (
 type HubOptions struct {
 	ConfigDir      string // empty uses an in-memory UID map
 	BodyCacheBytes int64
+	MaxMessageCap  int64
 	PollInterval   time.Duration
 	PollJitter     time.Duration
 	Now            func() time.Time
@@ -168,10 +170,23 @@ type FolderState struct {
 	mu             sync.Mutex
 	loaded         bool
 	complete       bool
+	uidSorted      bool
 	validity       uint32
 	msgs           []FolderMsg
 	view           *MailboxView
 	oversizedUntil time.Time
+}
+
+func (f *FolderState) UIDsSortedLocked() bool {
+	return f.uidSorted
+}
+
+func (f *FolderState) appendLocked(m FolderMsg) {
+	if len(f.msgs) > 0 && m.UID <= f.msgs[len(f.msgs)-1].UID {
+		f.uidSorted = false
+	}
+	f.msgs = append(f.msgs, m)
+	f.view.QueueNumMessages(uint32(len(f.msgs)))
 }
 
 type ActiveAccount struct {
@@ -201,6 +216,9 @@ type ActiveAccount struct {
 }
 
 func newActiveAccount(acc Account, uids *uidmap.Store, opts HubOptions) *ActiveAccount {
+	if opts.MaxMessageCap <= 0 {
+		opts.MaxMessageCap = DefaultMaxMessageCap
+	}
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	return &ActiveAccount{
 		acc:        acc,
@@ -713,6 +731,7 @@ func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, 
 	if !fs.loaded {
 		fs.validity = validity
 		fs.msgs = nextList
+		fs.uidSorted = true
 		fs.view = NewMailboxView(uint32(len(nextList)))
 		fs.loaded = true
 		fs.complete = true
@@ -766,8 +785,7 @@ func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, 
 	}
 
 	for _, add := range additions {
-		fs.msgs = append(fs.msgs, add)
-		fs.view.QueueNumMessages(uint32(len(fs.msgs)))
+		fs.appendLocked(add)
 	}
 	fs.validity = validity
 	fs.complete = true
@@ -896,23 +914,126 @@ func (a *ActiveAccount) applyEventsToFolder(fs *FolderState, events []MessageEve
 		}
 	}
 
+	pending := make([]FolderMsg, len(newMetas))
 	for i, meta := range newMetas {
-		fs.msgs = append(fs.msgs, FolderMsg{
+		pending[i] = FolderMsg{
 			UID:  imap.UID(newUIDs[i]),
 			Meta: cloneMeta(meta),
-		})
-		fs.view.QueueNumMessages(uint32(len(fs.msgs)))
+		}
+	}
+	slices.SortFunc(pending, func(x, y FolderMsg) int {
+		return cmp.Compare(x.UID, y.UID)
+	})
+	for _, m := range pending {
+		fs.appendLocked(m)
+	}
+	return nil
+}
+
+func (a *ActiveAccount) FetchMessage(ctx context.Context, msgID string) (*MessageContent, error) {
+	if err := a.acc.DegradedErr(); err != nil {
+		return nil, err
+	}
+	return a.bodyCache.GetOrLoadMessage(ctx, msgID, func(loadCtx context.Context) (*MessageContent, error) {
+		return a.acc.FetchMessage(loadCtx, msgID)
+	})
+}
+
+func (a *ActiveAccount) FetchAttachmentEncoded(ctx context.Context, mc *MessageContent, att AttachmentInfo) ([]byte, error) {
+	if err := a.acc.DegradedErr(); err != nil {
+		return nil, err
+	}
+	return a.bodyCache.GetOrLoadAttachment(ctx, mc.ID, att.ID, func(loadCtx context.Context) ([]byte, error) {
+		raw, err := a.acc.FetchAttachment(loadCtx, mc.ID, mc.AddressID, att)
+		if err != nil {
+			return nil, err
+		}
+		return EncodeAttachmentBody(att.MIMEType, raw), nil
+	})
+}
+
+func (a *ActiveAccount) AssembleRelated(ctx context.Context, mc *MessageContent) ([]byte, error) {
+	if err := a.checkRawBudget(mc, mc.InlineAtts); err != nil {
+		return nil, err
+	}
+	running := int64(len(mc.HeaderBytes) + len(mc.TextEncodedBody))
+	inlineEnc := make([][]byte, len(mc.InlineAtts))
+	for i, att := range mc.InlineAtts {
+		enc, err := a.FetchAttachmentEncoded(ctx, mc, att)
+		if err != nil {
+			return nil, err
+		}
+		actual := DecodedAttachmentSize(att.MIMEType, enc)
+		if actual > a.opts.MaxMessageCap-running {
+			return nil, fmt.Errorf("message %s with inline attachments: %w (%d bytes)", mc.ID, ErrMessageTooLarge, a.opts.MaxMessageCap)
+		}
+		running += actual
+		inlineEnc[i] = enc
+	}
+	return AssembleRelatedBody(mc, inlineEnc), nil
+}
+
+func (a *ActiveAccount) AssembleFullRFC822(ctx context.Context, mc *MessageContent) ([]byte, error) {
+	if mc.FullRFC822 != nil {
+		return mc.FullRFC822, nil
+	}
+	allAtts := make([]AttachmentInfo, 0, len(mc.InlineAtts)+len(mc.RegularAtts))
+	allAtts = append(allAtts, mc.InlineAtts...)
+	allAtts = append(allAtts, mc.RegularAtts...)
+	if err := a.checkRawBudget(mc, allAtts); err != nil {
+		return nil, err
+	}
+
+	running := int64(len(mc.HeaderBytes) + len(mc.TextEncodedBody))
+	inlineEnc := make([][]byte, len(mc.InlineAtts))
+	for i, att := range mc.InlineAtts {
+		enc, err := a.FetchAttachmentEncoded(ctx, mc, att)
+		if err != nil {
+			return nil, err
+		}
+		actual := DecodedAttachmentSize(att.MIMEType, enc)
+		if actual > a.opts.MaxMessageCap-running {
+			return nil, fmt.Errorf("message %s with attachments: %w (%d bytes)", mc.ID, ErrMessageTooLarge, a.opts.MaxMessageCap)
+		}
+		running += actual
+		inlineEnc[i] = enc
+	}
+	regEnc := make([][]byte, len(mc.RegularAtts))
+	for i, att := range mc.RegularAtts {
+		enc, err := a.FetchAttachmentEncoded(ctx, mc, att)
+		if err != nil {
+			return nil, err
+		}
+		actual := DecodedAttachmentSize(att.MIMEType, enc)
+		if actual > a.opts.MaxMessageCap-running {
+			return nil, fmt.Errorf("message %s with attachments: %w (%d bytes)", mc.ID, ErrMessageTooLarge, a.opts.MaxMessageCap)
+		}
+		running += actual
+		regEnc[i] = enc
+	}
+	return AssembleFullRFC822(mc, inlineEnc, regEnc)
+}
+
+func (a *ActiveAccount) checkRawBudget(mc *MessageContent, atts []AttachmentInfo) error {
+	total := int64(len(mc.HeaderBytes) + len(mc.TextEncodedBody))
+	if total > a.opts.MaxMessageCap {
+		return fmt.Errorf("message %s: %w (%d bytes)", mc.ID, ErrMessageTooLarge, a.opts.MaxMessageCap)
+	}
+	for _, att := range atts {
+		if att.Size < 0 || att.Size > a.opts.MaxMessageCap-total {
+			return fmt.Errorf("message %s with attachments: %w (%d bytes)", mc.ID, ErrMessageTooLarge, a.opts.MaxMessageCap)
+		}
+		total += att.Size
 	}
 	return nil
 }
 
 func (a *ActiveAccount) FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error) {
-	if err := a.acc.DegradedErr(); err != nil {
+	mc, err := a.FetchMessage(ctx, msgID)
+	if err != nil {
 		return nil, err
 	}
-	return a.bodyCache.GetOrLoad(ctx, msgID, func(loadCtx context.Context) ([]byte, error) {
-		return a.acc.FetchRawRFC822(loadCtx, msgID)
-	})
+	return a.AssembleFullRFC822(ctx, mc)
 }
 
 func (f *FolderState) WithLock(fn func(validity uint32, msgs []FolderMsg, view *MailboxView)) {

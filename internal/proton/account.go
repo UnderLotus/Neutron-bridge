@@ -177,8 +177,12 @@ func (a *AccountAdapter) ListMetadataPage(ctx context.Context, labelID string, p
 	return -1, out, nil
 }
 
-func (a *AccountAdapter) FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error) {
-	return a.sess.FetchRawRFC822(ctx, msgID)
+func (a *AccountAdapter) FetchMessage(ctx context.Context, msgID string) (*bridge.MessageContent, error) {
+	return a.sess.FetchMessage(ctx, msgID)
+}
+
+func (a *AccountAdapter) FetchAttachment(ctx context.Context, msgID, addrID string, att bridge.AttachmentInfo) ([]byte, error) {
+	return a.sess.FetchAttachment(ctx, msgID, addrID, att)
 }
 
 func (a *AccountAdapter) SetRead(ctx context.Context, msgIDs []string, read bool) error {

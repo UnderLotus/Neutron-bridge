@@ -1,7 +1,6 @@
 package proton
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -18,6 +17,7 @@ import (
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"golang.org/x/crypto/chacha20poly1305"
 
+	"github.com/UnderLotus/Neutron-bridge/internal/bridge"
 	"github.com/UnderLotus/Neutron-bridge/internal/store"
 )
 
@@ -536,51 +536,6 @@ func (s *Session) KeyRingForAddress(addrID string) (*crypto.KeyRing, bool) {
 	return nil, false
 }
 
-func (s *Session) FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error) {
-	opCtx, release, err := s.beginOp(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
-	select {
-	case s.inFlightSem <- struct{}{}:
-		defer func() { <-s.inFlightSem }()
-	case <-opCtx.Done():
-		return nil, opCtx.Err()
-	}
-
-	msg, err := s.client.GetMessage(opCtx, msgID)
-	if err := s.checkResult(err, "GetMessage"); err != nil {
-		return nil, err
-	}
-	kr, ok := s.KeyRingForAddress(msg.AddressID)
-	if !ok {
-		return nil, fmt.Errorf("no unlocked keyring for message %s (address %s)", msgID, msg.AddressID)
-	}
-
-	var totalBytes int64 = int64(len(msg.Body)) + int64(len(msg.Header))
-	if totalBytes > s.maxMessageCap {
-		return nil, fmt.Errorf("message %s exceeds max size cap (%d bytes)", msgID, s.maxMessageCap)
-	}
-
-	attData := make(map[string][]byte, len(msg.Attachments))
-	for _, att := range msg.Attachments {
-		if totalBytes+att.Size > s.maxMessageCap {
-			return nil, fmt.Errorf("message %s with attachments exceeds max size cap (%d bytes)", msgID, s.maxMessageCap)
-		}
-		var buf bytes.Buffer
-		err := s.client.GetAttachmentInto(opCtx, att.ID, &limitedWriter{w: &buf, remaining: s.maxMessageCap - totalBytes})
-		if err := s.checkResult(err, "GetAttachmentInto"); err != nil {
-			return nil, err
-		}
-		attData[att.ID] = buf.Bytes()
-		totalBytes += int64(buf.Len())
-	}
-
-	return goproton.BuildRFC822(kr, msg, attData)
-}
-
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancelBase()
@@ -614,7 +569,7 @@ func (lw *limitedWriter) ReadFrom(r io.Reader) (int64, error) {
 	lr := &io.LimitedReader{R: r, N: lw.remaining + 1}
 	n, err := io.Copy(lw.w, lr)
 	if n > lw.remaining {
-		return n, fmt.Errorf("attachment exceeded size limit")
+		return n, bridge.ErrMessageTooLarge
 	}
 	lw.remaining -= n
 	return n, err

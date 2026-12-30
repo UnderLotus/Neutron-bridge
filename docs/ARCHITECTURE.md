@@ -157,7 +157,8 @@ type Account interface {
     Addresses(ctx context.Context) ([]Address, error)
     Folders(ctx context.Context) ([]Folder, error)
     ListMetadataPage(ctx context.Context, labelID string, page, pageSize int) (total int, msgs []MessageMeta, err error)
-    FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error)
+    FetchMessage(ctx context.Context, msgID string) (*MessageContent, error)
+    FetchAttachment(ctx context.Context, msgID, addrID string, att AttachmentInfo) ([]byte, error)
 
     // Write operations (gated by imap.Options.ReadOnly / EXAMINE / NoSyncSeen before reaching Account)
     SetRead(ctx context.Context, msgIDs []string, read bool) error

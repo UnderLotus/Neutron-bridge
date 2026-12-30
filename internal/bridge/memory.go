@@ -26,8 +26,11 @@ const (
 )
 
 type memMessage struct {
-	meta MessageMeta
-	raw  []byte
+	meta    MessageMeta
+	raw     []byte
+	lazy    *MessageContent
+	atts    map[string][]byte
+	attErrs map[string]error
 }
 
 type MemoryBackend struct {
@@ -112,10 +115,11 @@ type MemoryAccount struct {
 	password    string
 	addresses   []Address
 	folders     []Folder
-	messages    map[string]*memMessage
-	events      []MessageEvent
-	nextID      int
-	fetchCounts map[string]int
+	messages       map[string]*memMessage
+	events         []MessageEvent
+	nextID         int
+	fetchCounts    map[string]int
+	attFetchCounts map[string]map[string]int
 
 	failPageMu sync.Mutex
 	failPage   map[int]error
@@ -136,10 +140,11 @@ func NewMemoryAccount(username, password string) *MemoryAccount {
 			CanReceive:  true,
 			Active:      true,
 		}},
-		folders:     SystemFolders(),
-		messages:    make(map[string]*memMessage),
-		fetchCounts: make(map[string]int),
-		failPage:    make(map[int]error),
+		folders:        SystemFolders(),
+		messages:       make(map[string]*memMessage),
+		fetchCounts:    make(map[string]int),
+		attFetchCounts: make(map[string]map[string]int),
+		failPage:       make(map[int]error),
 	}
 }
 
@@ -165,6 +170,54 @@ func (a *MemoryAccount) FetchCount(msgID string) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.fetchCounts[msgID]
+}
+
+func (a *MemoryAccount) AttachmentFetchCount(msgID, attID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.attFetchCounts[msgID][attID]
+}
+
+func (a *MemoryAccount) TotalAttachmentFetchCount(msgID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var sum int
+	for _, n := range a.attFetchCounts[msgID] {
+		sum += n
+	}
+	return sum
+}
+
+func (a *MemoryAccount) AddLazyMessage(meta MessageMeta, mc *MessageContent, attPayloads map[string][]byte, attErrs map[string]error) MessageMeta {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if meta.ID == "" {
+		a.nextID++
+		meta.ID = fmt.Sprintf("mem-msg-%d", a.nextID)
+	}
+	if meta.AddressID == "" {
+		meta.AddressID = "addr-1"
+	}
+	mc.ID = meta.ID
+	mc.AddressID = meta.AddressID
+	meta.NumAttachments = len(mc.InlineAtts) + len(mc.RegularAtts)
+	copiedAtts := make(map[string][]byte, len(attPayloads))
+	for k, v := range attPayloads {
+		copiedAtts[k] = bytes.Clone(v)
+	}
+	copiedErrs := make(map[string]error, len(attErrs))
+	for k, v := range attErrs {
+		copiedErrs[k] = v
+	}
+	a.messages[meta.ID] = &memMessage{
+		meta:    cloneMeta(meta),
+		lazy:    mc,
+		atts:    copiedAtts,
+		attErrs: copiedErrs,
+	}
+	mCopy := cloneMeta(meta)
+	a.events = append(a.events, MessageEvent{ID: meta.ID, Action: EventCreate, Meta: &mCopy})
+	return meta
 }
 
 func (a *MemoryAccount) AddRawMessage(id string, labels []string, unread bool, ts time.Time, raw string) MessageMeta {
@@ -258,7 +311,7 @@ func (a *MemoryAccount) ListMetadataPage(_ context.Context, labelID string, page
 	return total, matching[start:end], nil
 }
 
-func (a *MemoryAccount) FetchRawRFC822(_ context.Context, msgID string) ([]byte, error) {
+func (a *MemoryAccount) FetchMessage(_ context.Context, msgID string) (*MessageContent, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.fetchCounts[msgID]++
@@ -266,7 +319,35 @@ func (a *MemoryAccount) FetchRawRFC822(_ context.Context, msgID string) ([]byte,
 	if !ok {
 		return nil, fmt.Errorf("message %q not found", msgID)
 	}
-	return bytes.Clone(m.raw), nil
+	if m.lazy != nil {
+		return m.lazy, nil
+	}
+	return &MessageContent{
+		ID:         msgID,
+		AddressID:  m.meta.AddressID,
+		FullRFC822: bytes.Clone(m.raw),
+	}, nil
+}
+
+func (a *MemoryAccount) FetchAttachment(_ context.Context, msgID, _ string, att AttachmentInfo) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.attFetchCounts[msgID] == nil {
+		a.attFetchCounts[msgID] = make(map[string]int)
+	}
+	a.attFetchCounts[msgID][att.ID]++
+	m, ok := a.messages[msgID]
+	if !ok {
+		return nil, fmt.Errorf("message %q not found", msgID)
+	}
+	if err, ok := m.attErrs[att.ID]; ok {
+		return nil, err
+	}
+	data, ok := m.atts[att.ID]
+	if !ok {
+		return nil, fmt.Errorf("attachment %q on message %q not found", att.ID, msgID)
+	}
+	return bytes.Clone(data), nil
 }
 
 func (a *MemoryAccount) SetRead(_ context.Context, msgIDs []string, read bool) error {

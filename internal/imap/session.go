@@ -2,6 +2,7 @@ package imap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -341,7 +342,7 @@ type resolvedMsg struct {
 // resolveNumSetLocked translates numSet using SessionView under folder.mu,
 // resolving sequence `*` strictly against view.ClientCount() (last announced count)
 // so a vanished tail message never falls back to its predecessor.
-func resolveNumSetLocked(numSet imap.NumSet, msgs []bridge.FolderMsg, view *bridge.SessionView) []resolvedMsg {
+func resolveNumSetLocked(numSet imap.NumSet, msgs []bridge.FolderMsg, uidSorted bool, view *bridge.SessionView) []resolvedMsg {
 	if view == nil || len(msgs) == 0 {
 		return nil
 	}
@@ -387,26 +388,91 @@ func resolveNumSetLocked(numSet imap.NumSet, msgs []bridge.FolderMsg, view *brid
 			}
 		}
 	case imap.UIDSet:
-		maxUID := msgs[len(msgs)-1].UID
-		for i, m := range msgs {
-			if !uidSetContains(set, m.UID, maxUID) {
-				continue
+		maxUID := maxUIDLocked(msgs, uidSorted)
+		if !uidSorted {
+			for i, m := range msgs {
+				if !uidSetContains(set, m.UID, maxUID) {
+					continue
+				}
+				srvSeq := uint32(i + 1)
+				cliSeq := view.EncodeSeqNum(srvSeq)
+				if cliSeq == 0 {
+					continue
+				}
+				out = append(out, resolvedMsg{
+					clientSeq: cliSeq,
+					serverSeq: srvSeq,
+					uid:       m.UID,
+					meta:      m.Meta,
+					deleted:   m.Deleted,
+				})
 			}
-			srvSeq := uint32(i + 1)
-			cliSeq := view.EncodeSeqNum(srvSeq)
-			if cliSeq == 0 {
-				continue
+			return out
+		}
+		type uidRange struct{ start, stop imap.UID }
+		ranges := make([]uidRange, 0, len(set))
+		for _, r := range set {
+			start, stop := r.Start, r.Stop
+			if start == 0 {
+				start = maxUID
 			}
-			out = append(out, resolvedMsg{
-				clientSeq: cliSeq,
-				serverSeq: srvSeq,
-				uid:       m.UID,
-				meta:      m.Meta,
-				deleted:   m.Deleted,
+			if stop == 0 {
+				stop = maxUID
+			}
+			if start > stop {
+				start, stop = stop, start
+			}
+			ranges = append(ranges, uidRange{start: start, stop: stop})
+		}
+		slices.SortFunc(ranges, func(a, b uidRange) int {
+			return cmp.Compare(a.start, b.start)
+		})
+		merged := ranges[:0]
+		for _, r := range ranges {
+			if len(merged) == 0 || r.start > merged[len(merged)-1].stop {
+				merged = append(merged, r)
+			} else if r.stop > merged[len(merged)-1].stop {
+				merged[len(merged)-1].stop = r.stop
+			}
+		}
+		for _, r := range merged {
+			lo, _ := slices.BinarySearchFunc(msgs, r.start, func(m bridge.FolderMsg, target imap.UID) int {
+				return cmp.Compare(m.UID, target)
 			})
+			for i := lo; i < len(msgs) && msgs[i].UID <= r.stop; i++ {
+				srvSeq := uint32(i + 1)
+				cliSeq := view.EncodeSeqNum(srvSeq)
+				if cliSeq == 0 {
+					continue
+				}
+				m := msgs[i]
+				out = append(out, resolvedMsg{
+					clientSeq: cliSeq,
+					serverSeq: srvSeq,
+					uid:       m.UID,
+					meta:      m.Meta,
+					deleted:   m.Deleted,
+				})
+			}
 		}
 	}
 	return out
+}
+
+func maxUIDLocked(msgs []bridge.FolderMsg, uidSorted bool) imap.UID {
+	if len(msgs) == 0 {
+		return 0
+	}
+	if uidSorted {
+		return msgs[len(msgs)-1].UID
+	}
+	var maxUID imap.UID
+	for _, m := range msgs {
+		if m.UID > maxUID {
+			maxUID = m.UID
+		}
+	}
+	return maxUID
 }
 
 func uidSetContains(set imap.UIDSet, uid, maxUID imap.UID) bool {
@@ -438,7 +504,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 
 	var matched []resolvedMsg
 	s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
-		matched = resolveNumSetLocked(numSet, msgs, s.view)
+		matched = resolveNumSetLocked(numSet, msgs, s.selected.UIDsSortedLocked(), s.view)
 	})
 
 	needsBody := options.BodyStructure != nil || len(options.BodySection) > 0
@@ -455,10 +521,10 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 	var markReadIDs []string
 
 	for _, rm := range matched {
-		var raw []byte
+		var pf *prefetchedMessage
 		if needsBody {
 			var err error
-			raw, err = s.account.FetchRawRFC822(ctx, rm.meta.ID)
+			pf, err = preflightFetch(ctx, s.account, rm.meta.ID, options)
 			if err != nil {
 				return err
 			}
@@ -483,8 +549,8 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			mw.WriteInternalDate(rm.meta.Time)
 		}
 		if options.RFC822Size {
-			if raw != nil {
-				mw.WriteRFC822Size(int64(len(raw)))
+			if pf != nil && pf.fullRaw != nil {
+				mw.WriteRFC822Size(int64(len(pf.fullRaw)))
 			} else if sz, ok := s.account.BodyCache().SizeOf(rm.meta.ID); ok {
 				mw.WriteRFC822Size(sz)
 			} else {
@@ -492,20 +558,17 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 			}
 		}
 		if options.Envelope {
-			if raw != nil {
-				mw.WriteEnvelope(extractEnvelopeOrFallback(raw, rm.meta))
+			if pf != nil {
+				mw.WriteEnvelope(extractEnvelopeFromContent(pf.mc, rm.meta))
 			} else {
 				mw.WriteEnvelope(envelopeFromMeta(rm.meta))
 			}
 		}
-		if options.BodyStructure != nil {
-			bs := imapserver.ExtractBodyStructure(bytes.NewReader(raw))
-			if bs != nil {
-				mw.WriteBodyStructure(bs)
-			}
+		if options.BodyStructure != nil && pf != nil && pf.bs != nil {
+			mw.WriteBodyStructure(pf.bs)
 		}
 		for _, sec := range options.BodySection {
-			data := imapserver.ExtractBodySection(bytes.NewReader(raw), sec)
+			data := pf.extractSection(sec)
 			bw := mw.WriteBodySection(sec, int64(len(data)))
 			if _, err := bw.Write(data); err != nil {
 				_ = bw.Close()
@@ -562,7 +625,7 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 
 	var matched []resolvedMsg
 	s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
-		matched = resolveNumSetLocked(numSet, msgs, s.view)
+		matched = resolveNumSetLocked(numSet, msgs, s.selected.UIDsSortedLocked(), s.view)
 	})
 	if len(matched) == 0 {
 		return nil
@@ -703,7 +766,7 @@ func (s *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) 
 
 	var matched []resolvedMsg
 	s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
-		matched = resolveNumSetLocked(numSet, msgs, s.view)
+		matched = resolveNumSetLocked(numSet, msgs, s.selected.UIDsSortedLocked(), s.view)
 	})
 	if len(matched) == 0 {
 		return nil, nil
@@ -788,7 +851,7 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 
 	var matched []resolvedMsg
 	s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
-		matched = resolveNumSetLocked(numSet, msgs, s.view)
+		matched = resolveNumSetLocked(numSet, msgs, s.selected.UIDsSortedLocked(), s.view)
 	})
 	if len(matched) == 0 {
 		return nil
@@ -888,7 +951,7 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 		if len(msgs) == 0 {
 			return
 		}
-		maxUID := msgs[len(msgs)-1].UID
+		maxUID := maxUIDLocked(msgs, s.selected.UIDsSortedLocked())
 		for i, m := range msgs {
 			if !m.Deleted {
 				continue

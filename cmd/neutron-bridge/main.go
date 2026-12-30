@@ -693,12 +693,12 @@ func cmdProbe(ctx context.Context, configDir string, opts proton.Options, args [
 	fmt.Printf("[2/4] Listed %d custom folders/labels and %d recent INBOX messages\n", len(labels), len(metas))
 
 	if len(metas) > 0 {
-		raw, err := sess.FetchRawRFC822(ctx, metas[0].ID)
+		mc, err := sess.FetchMessage(ctx, metas[0].ID)
 		if err != nil {
 			_ = sess.Close()
-			return fmt.Errorf("FetchRawRFC822(%s): %w", metas[0].ID, err)
+			return fmt.Errorf("FetchMessage(%s): %w", metas[0].ID, err)
 		}
-		fmt.Printf("[3/4] Fetched & decrypted newest INBOX message (%d RFC822 bytes)\n", len(raw))
+		fmt.Printf("[3/4] Fetched & decrypted newest INBOX message (%d bytes, %d attachments)\n", mc.ByteSize(), len(mc.InlineAtts)+len(mc.RegularAtts))
 	} else {
 		fmt.Println("[3/4] INBOX empty; skipped message decrypt check")
 	}

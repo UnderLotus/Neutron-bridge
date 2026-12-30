@@ -8,8 +8,9 @@ import (
 	"github.com/emersion/go-imap/v2"
 )
 
-// Proton system label IDs.
 const (
+	DefaultMaxMessageCap = 25 << 20
+
 	LabelInbox     = "0"
 	LabelAllDrafts = "1"
 	LabelAllSent   = "2"
@@ -28,6 +29,7 @@ var (
 	ErrAccountClosed     = errors.New("account closed")
 	ErrInvalidMessage    = errors.New("invalid outgoing message")
 	ErrDeliveryUncertain = errors.New("delivery status uncertain; check Sent before retrying")
+	ErrMessageTooLarge   = errors.New("message or attachment exceeds max size cap")
 )
 
 type Address struct {
@@ -157,6 +159,52 @@ type Backend interface {
 	OpenAccount(ctx context.Context, username, password string) (Account, error)
 }
 
+type AttachmentInfo struct {
+	ID          string
+	Name        string
+	Size        int64
+	MIMEType    string
+	Disposition string
+	Inline      bool
+	HeaderBytes []byte
+	KeyPackets  string
+}
+
+// MessageContent is immutable after construction. FullRFC822 is populated for
+// self-contained messages (0 attachments or PGP/MIME); otherwise the structured
+// fields describe the multipart/mixed tree so attachments load on demand.
+type MessageContent struct {
+	ID        string
+	AddressID string
+
+	FullRFC822 []byte
+
+	HeaderBytes     []byte
+	MixedBoundary   string
+	RelatedBoundary string
+	TextHeaderBytes []byte
+	TextEncodedBody []byte
+	InlineAtts      []AttachmentInfo
+	RegularAtts     []AttachmentInfo
+}
+
+func (m *MessageContent) ByteSize() int64 {
+	if m == nil {
+		return 0
+	}
+	n := int64(len(m.FullRFC822) + len(m.HeaderBytes) + len(m.TextHeaderBytes) + len(m.TextEncodedBody))
+	for _, a := range m.InlineAtts {
+		n += int64(len(a.HeaderBytes) + len(a.KeyPackets) + len(a.Name) + len(a.ID))
+	}
+	for _, a := range m.RegularAtts {
+		n += int64(len(a.HeaderBytes) + len(a.KeyPackets) + len(a.Name) + len(a.ID))
+	}
+	if n < 64 {
+		return 64
+	}
+	return n
+}
+
 type Account interface {
 	Username() string
 	AccountID() string
@@ -164,7 +212,8 @@ type Account interface {
 	Addresses(ctx context.Context) ([]Address, error)
 	Folders(ctx context.Context) ([]Folder, error)
 	ListMetadataPage(ctx context.Context, labelID string, page, pageSize int) (total int, msgs []MessageMeta, err error)
-	FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error)
+	FetchMessage(ctx context.Context, msgID string) (*MessageContent, error)
+	FetchAttachment(ctx context.Context, msgID, addrID string, att AttachmentInfo) ([]byte, error)
 
 	SetRead(ctx context.Context, msgIDs []string, read bool) error
 	LabelMessages(ctx context.Context, labelID string, msgIDs []string) error

@@ -44,6 +44,43 @@ func TestBodyCacheLRUAndSingleflight(t *testing.T) {
 	if got := loads.Load(); got != 1 {
 		t.Fatalf("singleflight loads = %d, want 1", got)
 	}
+
+	// Layered message + attachment caching, SizeOf honesty, and Delete cascading.
+	c2 := NewBodyCache(4096)
+	lazyMC := &MessageContent{
+		ID:          "m-lazy",
+		HeaderBytes: []byte("Subject: Hi\r\n\r\n"),
+		RegularAtts: []AttachmentInfo{{ID: "a1", Size: 1000}},
+	}
+	if _, err := c2.GetOrLoadMessage(context.Background(), "m-lazy", func(context.Context) (*MessageContent, error) {
+		return lazyMC, nil
+	}); err != nil {
+		t.Fatalf("GetOrLoadMessage(lazy): %v", err)
+	}
+	if _, ok := c2.SizeOf("m-lazy"); ok {
+		t.Fatal("SizeOf should return false for lazy message without FullRFC822")
+	}
+	if _, err := c2.GetOrLoadAttachment(context.Background(), "m-lazy", "a1", func(context.Context) ([]byte, error) {
+		return []byte("encoded-att"), nil
+	}); err != nil {
+		t.Fatalf("GetOrLoadAttachment: %v", err)
+	}
+	fullMC := &MessageContent{ID: "m-full", FullRFC822: []byte("From: a@b\r\n\r\nhi")}
+	if _, err := c2.GetOrLoadMessage(context.Background(), "m-full", func(context.Context) (*MessageContent, error) {
+		return fullMC, nil
+	}); err != nil {
+		t.Fatalf("GetOrLoadMessage(full): %v", err)
+	}
+	if sz, ok := c2.SizeOf("m-full"); !ok || sz != int64(len(fullMC.FullRFC822)) {
+		t.Fatalf("SizeOf(m-full) = (%d, %v), want (%d, true)", sz, ok, len(fullMC.FullRFC822))
+	}
+	c2.Delete("m-lazy")
+	if _, ok := c2.GetMessage("m-lazy"); ok {
+		t.Fatal("Delete should evict cached MessageContent")
+	}
+	if _, ok := c2.GetAttachment("m-lazy", "a1"); ok {
+		t.Fatal("Delete should evict all cached attachments of the message")
+	}
 }
 
 func TestSentLogMatchesOnlyConfidentCorrelations(t *testing.T) {
