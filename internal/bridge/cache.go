@@ -16,37 +16,63 @@ const (
 	defaultSentLogTTL     = 15 * time.Minute
 )
 
+type cacheClass uint8
+
+const (
+	classMsg cacheClass = iota
+	classAtt
+)
+
 type cacheEntry struct {
 	key   string
 	msgID string
+	class cacheClass
 	size  int64
+	touch uint64
 	val   any
 }
 
+// BodyCache is a single byte-budgeted LRU that guarantees at least 20% capacity
+// for messages (capping attachments at 80%) while letting messages and attachments
+// share the remaining 80% by recency so neither class starves the other.
 type BodyCache struct {
-	mu       sync.Mutex
-	maxBytes int64
-	curBytes int64
-	ll       *list.List
-	items    map[string]*list.Element
-	byMsg    map[string]map[string]struct{}
-	sf       singleflight.Group
+	mu          sync.Mutex
+	maxBytes    int64
+	attMaxBytes int64
+	msgBytes    int64
+	attBytes    int64
+	touchSeq    uint64
+	msgLL       *list.List
+	attLL       *list.List
+	items       map[string]*list.Element
+	byMsg       map[string]map[string]struct{}
+	sf          singleflight.Group
 }
 
 func NewBodyCache(maxBytes int64) *BodyCache {
 	if maxBytes <= 0 {
 		maxBytes = DefaultBodyCacheBytes
 	}
+	msgReserve := maxBytes / 5
 	return &BodyCache{
-		maxBytes: maxBytes,
-		ll:       list.New(),
-		items:    make(map[string]*list.Element),
-		byMsg:    make(map[string]map[string]struct{}),
+		maxBytes:    maxBytes,
+		attMaxBytes: maxBytes - msgReserve,
+		msgLL:       list.New(),
+		attLL:       list.New(),
+		items:       make(map[string]*list.Element),
+		byMsg:       make(map[string]map[string]struct{}),
 	}
 }
 
-func msgCacheKey(msgID string) string           { return "msg:" + msgID }
-func attCacheKey(msgID, attID string) string    { return "att:" + msgID + ":" + attID }
+func msgCacheKey(msgID string) string        { return "msg:" + msgID }
+func attCacheKey(msgID, attID string) string { return "att:" + msgID + ":" + attID }
+
+func (c *BodyCache) listFor(class cacheClass) *list.List {
+	if class == classAtt {
+		return c.attLL
+	}
+	return c.msgLL
+}
 
 func (c *BodyCache) getAny(key string) (any, bool) {
 	c.mu.Lock()
@@ -55,45 +81,109 @@ func (c *BodyCache) getAny(key string) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	c.ll.MoveToFront(el)
-	return el.Value.(*cacheEntry).val, true
+	ent := el.Value.(*cacheEntry)
+	c.touchSeq++
+	ent.touch = c.touchSeq
+	c.listFor(ent.class).MoveToFront(el)
+	return ent.val, true
 }
 
-func (c *BodyCache) putAny(key, msgID string, val any, size int64) {
+func (c *BodyCache) putAny(key, msgID string, class cacheClass, val any, size int64) {
 	if size < 0 {
 		size = 0
 	}
-	if size > c.maxBytes {
-		return
+	limit := c.maxBytes
+	if class == classAtt {
+		limit = c.attMaxBytes
 	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if size > limit {
+		if el, ok := c.items[key]; ok {
+			c.removeEntryLocked(el, el.Value.(*cacheEntry))
+		}
+		return
+	}
+
+	c.touchSeq++
 	if el, ok := c.items[key]; ok {
 		old := el.Value.(*cacheEntry)
-		c.curBytes -= old.size
-		if old.msgID != msgID {
-			c.unlinkMsgLocked(old.msgID, key)
-			c.linkMsgLocked(msgID, key)
-			old.msgID = msgID
+		if old.class == class {
+			c.addBytesLocked(old.class, size-old.size)
+			if old.msgID != msgID {
+				c.unlinkMsgLocked(old.msgID, key)
+				c.linkMsgLocked(msgID, key)
+				old.msgID = msgID
+			}
+			old.val = val
+			old.size = size
+			old.touch = c.touchSeq
+			c.listFor(class).MoveToFront(el)
+		} else {
+			c.removeEntryLocked(el, old)
+			c.insertEntryLocked(&cacheEntry{
+				key:   key,
+				msgID: msgID,
+				class: class,
+				size:  size,
+				touch: c.touchSeq,
+				val:   val,
+			})
 		}
-		old.val = val
-		old.size = size
-		c.curBytes += size
-		c.ll.MoveToFront(el)
 	} else {
-		el := c.ll.PushFront(&cacheEntry{key: key, msgID: msgID, size: size, val: val})
-		c.items[key] = el
-		c.linkMsgLocked(msgID, key)
-		c.curBytes += size
+		c.insertEntryLocked(&cacheEntry{
+			key:   key,
+			msgID: msgID,
+			class: class,
+			size:  size,
+			touch: c.touchSeq,
+			val:   val,
+		})
 	}
-	for c.curBytes > c.maxBytes {
-		back := c.ll.Back()
+
+	for c.attBytes > c.attMaxBytes {
+		back := c.attLL.Back()
 		if back == nil {
 			break
 		}
-		ent := back.Value.(*cacheEntry)
-		c.removeEntryLocked(back, ent)
+		c.removeEntryLocked(back, back.Value.(*cacheEntry))
+	}
+	for c.msgBytes+c.attBytes > c.maxBytes {
+		msgBack := c.msgLL.Back()
+		attBack := c.attLL.Back()
+		switch {
+		case msgBack == nil && attBack == nil:
+			return
+		case attBack == nil:
+			c.removeEntryLocked(msgBack, msgBack.Value.(*cacheEntry))
+		case msgBack == nil:
+			c.removeEntryLocked(attBack, attBack.Value.(*cacheEntry))
+		default:
+			mEnt := msgBack.Value.(*cacheEntry)
+			aEnt := attBack.Value.(*cacheEntry)
+			if mEnt.touch <= aEnt.touch {
+				c.removeEntryLocked(msgBack, mEnt)
+			} else {
+				c.removeEntryLocked(attBack, aEnt)
+			}
+		}
+	}
+}
+
+func (c *BodyCache) insertEntryLocked(ent *cacheEntry) {
+	el := c.listFor(ent.class).PushFront(ent)
+	c.items[ent.key] = el
+	c.linkMsgLocked(ent.msgID, ent.key)
+	c.addBytesLocked(ent.class, ent.size)
+}
+
+func (c *BodyCache) addBytesLocked(class cacheClass, delta int64) {
+	if class == classAtt {
+		c.attBytes += delta
+	} else {
+		c.msgBytes += delta
 	}
 }
 
@@ -124,11 +214,11 @@ func (c *BodyCache) unlinkMsgLocked(msgID, key string) {
 func (c *BodyCache) removeEntryLocked(el *list.Element, ent *cacheEntry) {
 	delete(c.items, ent.key)
 	c.unlinkMsgLocked(ent.msgID, ent.key)
-	c.ll.Remove(el)
-	c.curBytes -= ent.size
+	c.listFor(ent.class).Remove(el)
+	c.addBytesLocked(ent.class, -ent.size)
 }
 
-func (c *BodyCache) getOrLoadAny(ctx context.Context, key, msgID string, load func(context.Context) (any, int64, error)) (any, error) {
+func (c *BodyCache) getOrLoadAny(ctx context.Context, key, msgID string, class cacheClass, load func(context.Context) (any, int64, error)) (any, error) {
 	if val, ok := c.getAny(key); ok {
 		return val, nil
 	}
@@ -140,7 +230,7 @@ func (c *BodyCache) getOrLoadAny(ctx context.Context, key, msgID string, load fu
 		if err != nil {
 			return nil, err
 		}
-		c.putAny(key, msgID, val, size)
+		c.putAny(key, msgID, class, val, size)
 		return val, nil
 	})
 	select {
@@ -181,7 +271,7 @@ func (c *BodyCache) SizeOf(msgID string) (int64, bool) {
 }
 
 func (c *BodyCache) Put(key string, data []byte) {
-	c.putAny(key, key, data, int64(len(data)))
+	c.putAny(key, key, classMsg, data, int64(len(data)))
 }
 
 func (c *BodyCache) Delete(msgID string) {
@@ -204,7 +294,7 @@ func (c *BodyCache) Delete(msgID string) {
 }
 
 func (c *BodyCache) GetOrLoad(ctx context.Context, key string, load func(context.Context) ([]byte, error)) ([]byte, error) {
-	val, err := c.getOrLoadAny(ctx, key, key, func(loadCtx context.Context) (any, int64, error) {
+	val, err := c.getOrLoadAny(ctx, key, key, classMsg, func(loadCtx context.Context) (any, int64, error) {
 		b, err := load(loadCtx)
 		if err != nil {
 			return nil, 0, err
@@ -227,7 +317,7 @@ func (c *BodyCache) GetMessage(msgID string) (*MessageContent, bool) {
 }
 
 func (c *BodyCache) GetOrLoadMessage(ctx context.Context, msgID string, load func(context.Context) (*MessageContent, error)) (*MessageContent, error) {
-	val, err := c.getOrLoadAny(ctx, msgCacheKey(msgID), msgID, func(loadCtx context.Context) (any, int64, error) {
+	val, err := c.getOrLoadAny(ctx, msgCacheKey(msgID), msgID, classMsg, func(loadCtx context.Context) (any, int64, error) {
 		mc, err := load(loadCtx)
 		if err != nil {
 			return nil, 0, err
@@ -250,7 +340,7 @@ func (c *BodyCache) GetAttachment(msgID, attID string) ([]byte, bool) {
 }
 
 func (c *BodyCache) GetOrLoadAttachment(ctx context.Context, msgID, attID string, load func(context.Context) ([]byte, error)) ([]byte, error) {
-	val, err := c.getOrLoadAny(ctx, attCacheKey(msgID, attID), msgID, func(loadCtx context.Context) (any, int64, error) {
+	val, err := c.getOrLoadAny(ctx, attCacheKey(msgID, attID), msgID, classAtt, func(loadCtx context.Context) (any, int64, error) {
 		b, err := load(loadCtx)
 		if err != nil {
 			return nil, 0, err

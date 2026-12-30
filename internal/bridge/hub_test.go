@@ -83,6 +83,152 @@ func TestBodyCacheLRUAndSingleflight(t *testing.T) {
 	}
 }
 
+func TestBodyCacheMessageReserveAndNoAttachmentStarvation(t *testing.T) {
+	ctx := context.Background()
+	makeMsg := func(id string, sz int) *MessageContent {
+		return &MessageContent{ID: id, FullRFC822: make([]byte, sz)}
+	}
+	loadMsg := func(c *BodyCache, id string, sz int) {
+		t.Helper()
+		if _, err := c.GetOrLoadMessage(ctx, id, func(context.Context) (*MessageContent, error) {
+			return makeMsg(id, sz), nil
+		}); err != nil {
+			t.Fatalf("GetOrLoadMessage(%s): %v", id, err)
+		}
+	}
+	loadAtt := func(c *BodyCache, msgID, attID string, sz int) []byte {
+		t.Helper()
+		b, err := c.GetOrLoadAttachment(ctx, msgID, attID, func(context.Context) ([]byte, error) {
+			return make([]byte, sz), nil
+		})
+		if err != nil {
+			t.Fatalf("GetOrLoadAttachment(%s, %s): %v", msgID, attID, err)
+		}
+		return b
+	}
+
+	// 1. Attachment flood cannot evict the 20% message reserve (200B of 1000B).
+	c := NewBodyCache(1000)
+	loadMsg(c, "m1", 64)
+	loadMsg(c, "m2", 64)
+	loadMsg(c, "m3", 64) // 192B <= 200B reserve
+	for i := 0; i < 10; i++ {
+		loadAtt(c, "m-att", fmt.Sprintf("a%d", i), 300)
+	}
+	for _, id := range []string{"m1", "m2", "m3"} {
+		if _, ok := c.GetMessage(id); !ok {
+			t.Fatalf("message %s in 20%% reserve was evicted by attachments", id)
+		}
+	}
+	if c.attBytes > 800 || c.msgBytes+c.attBytes > 1000 {
+		t.Fatalf("budget violated: msg=%d att=%d", c.msgBytes, c.attBytes)
+	}
+
+	// 2. Messages filling 100% when idle do not starve subsequent attachments;
+	// excess messages yield back to the 20% floor while attachments can use up to 80%.
+	c2 := NewBodyCache(1000)
+	for i := 0; i < 10; i++ {
+		loadMsg(c2, fmt.Sprintf("m%d", i), 100)
+	}
+	if c2.msgBytes != 1000 {
+		t.Fatalf("expected messages to fill 100%% when idle, got %d", c2.msgBytes)
+	}
+	loadAtt(c2, "x", "a1", 400)
+	loadAtt(c2, "x", "a2", 400)
+	if _, ok := c2.GetAttachment("x", "a1"); !ok {
+		t.Fatal("a1 was starved by full message cache")
+	}
+	if _, ok := c2.GetAttachment("x", "a2"); !ok {
+		t.Fatal("a2 was starved by full message cache")
+	}
+	if _, ok := c2.GetMessage("m8"); !ok {
+		t.Fatal("newest reserved message m8 was evicted")
+	}
+	if _, ok := c2.GetMessage("m9"); !ok {
+		t.Fatal("newest reserved message m9 was evicted")
+	}
+	if c2.msgBytes != 200 || c2.attBytes != 800 {
+		t.Fatalf("got msg=%d att=%d, want 200 and 800", c2.msgBytes, c2.attBytes)
+	}
+
+	// 3. Shared 80% zone evicts by true recency: a small new message evicts an older
+	// excess message rather than wiping a hot attachment.
+	c3 := NewBodyCache(1000)
+	for i := 0; i < 5; i++ {
+		loadMsg(c3, fmt.Sprintf("m%d", i), 100) // 500B > 200B reserve
+	}
+	loadAtt(c3, "x", "hot", 500) // newer than m0..m4
+	loadMsg(c3, "m5", 100)       // triggers eviction; m0 is oldest, hot must stay
+	if _, ok := c3.GetAttachment("x", "hot"); !ok {
+		t.Fatal("hot attachment was evicted ahead of older excess message")
+	}
+	if _, ok := c3.GetMessage("m0"); ok {
+		t.Fatal("expected oldest excess message m0 to be evicted")
+	}
+
+	// 4. Oversized attachment (>80% cap) still returns to caller without evicting cached entries.
+	c4 := NewBodyCache(1000)
+	loadMsg(c4, "m1", 100)
+	loadAtt(c4, "x", "a1", 300)
+	big := loadAtt(c4, "x", "huge", 900)
+	if len(big) != 900 {
+		t.Fatalf("oversized attachment len = %d, want 900", len(big))
+	}
+	if _, ok := c4.GetAttachment("x", "huge"); ok {
+		t.Fatal("attachment > 80%% budget should not be cached")
+	}
+	if _, ok := c4.GetMessage("m1"); !ok {
+		t.Fatal("oversized attachment should not evict m1")
+	}
+	if _, ok := c4.GetAttachment("x", "a1"); !ok {
+		t.Fatal("oversized attachment should not evict a1")
+	}
+
+	// 5. A single huge message (>20% reserve) yields to a new attachment instead of starving it.
+	c5 := NewBodyCache(1000)
+	loadMsg(c5, "big", 950)
+	loadAtt(c5, "x", "a1", 100)
+	if _, ok := c5.GetAttachment("x", "a1"); !ok {
+		t.Fatal("a1 was starved by single huge message")
+	}
+	if _, ok := c5.GetMessage("big"); ok {
+		t.Fatal("expected single huge message to yield to a1")
+	}
+
+	// 6. A GetMessage hit reverses cross-class eviction order in the shared 80% zone.
+	c6 := NewBodyCache(1000)
+	loadMsg(c6, "m0", 300)
+	loadAtt(c6, "x", "a0", 500) // newer than m0 at insertion time
+	if _, ok := c6.GetMessage("m0"); !ok {
+		t.Fatal("expected m0 hit")
+	}
+	// m0 is now more recent than a0; adding m1 (300B -> total 1100B) must evict a0, not m0.
+	loadMsg(c6, "m1", 300)
+	if _, ok := c6.GetMessage("m0"); !ok {
+		t.Fatal("recently hit m0 should outlive older attachment a0")
+	}
+	if _, ok := c6.GetAttachment("x", "a0"); ok {
+		t.Fatal("expected older attachment a0 to be evicted after m0 was touched")
+	}
+
+	// 7. Mixed-size capacity reserve: 200B+64B msgs + 700B+50B atts evicts the 200B msg,
+	// leaving 64B resident msg + 750B att + 186B free (250B total available for messages >= 200B).
+	c7 := NewBodyCache(1000)
+	loadMsg(c7, "m-old", 200)
+	loadMsg(c7, "m-new", 64)
+	loadAtt(c7, "x", "a1", 700)
+	loadAtt(c7, "x", "a2", 50)
+	if _, ok := c7.GetMessage("m-old"); ok {
+		t.Fatal("expected oldest 200B msg to be evicted")
+	}
+	if _, ok := c7.GetMessage("m-new"); !ok {
+		t.Fatal("expected newer 64B msg to remain")
+	}
+	if c7.msgBytes != 64 || c7.attBytes != 750 {
+		t.Fatalf("got msg=%d att=%d, want 64 and 750", c7.msgBytes, c7.attBytes)
+	}
+}
+
 func TestSentLogMatchesOnlyConfidentCorrelations(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	log := NewSentLog(func() time.Time { return now })
