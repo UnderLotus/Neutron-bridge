@@ -1,0 +1,9 @@
+.git
+.github
+.env
+docs
+data
+*.md
+*.pem
+*.log
+neutron-bridge

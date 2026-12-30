@@ -1,0 +1,24 @@
+# Binaries
+/neutron-bridge
+/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Local secrets / runtime state
+.env
+data/
+sessions.json
+uidmap*.json
+uidvalidity*.json
+neutron-bridge.lock
+tls-managed.sha256
+*.pem
+*.der
+*.key
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

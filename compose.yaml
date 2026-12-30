@@ -1,0 +1,36 @@
+services:
+  neutron-bridge:
+    image: ghcr.io/underlotus/neutron-bridge:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: neutron-bridge
+    restart: unless-stopped
+    # If using a NAS bind mount (e.g. ./data:/data) owned by a NAS user instead of
+    # distroless nonroot (65532:65532), uncomment and match your host folder UID:GID:
+    # user: "1000:1000"
+    ports:
+      # Implicit TLS ports (IMAPS / SMTPS). Prefix with 127.0.0.1: for local-only host access.
+      - "${NEUTRON_IMAPS_PORT:-1993}:${NEUTRON_IMAPS_PORT:-1993}"
+      - "${NEUTRON_SMTPS_PORT:-1465}:${NEUTRON_SMTPS_PORT:-1465}"
+    environment:
+      NEUTRON_CONFIG_DIR: /data
+      NEUTRON_BIND: "${NEUTRON_BIND:-0.0.0.0}"
+      NEUTRON_IMAPS_PORT: "${NEUTRON_IMAPS_PORT:-1993}"
+      NEUTRON_SMTPS_PORT: "${NEUTRON_SMTPS_PORT:-1465}"
+      NEUTRON_TLS: "${NEUTRON_TLS:-true}"
+      NEUTRON_TLS_AUTO_HOSTS: "${NEUTRON_TLS_AUTO_HOSTS:-true}"
+      NEUTRON_TLS_HOSTS: "${NEUTRON_TLS_HOSTS:-}"
+      NEUTRON_READ_ONLY: "${NEUTRON_READ_ONLY:-true}"
+      NEUTRON_NO_SYNC_SEEN: "${NEUTRON_NO_SYNC_SEEN:-false}"
+      NEUTRON_DISABLE_IMAP: "${NEUTRON_DISABLE_IMAP:-false}"
+      NEUTRON_DISABLE_SMTP: "${NEUTRON_DISABLE_SMTP:-false}"
+      NEUTRON_POLL_INTERVAL: "${NEUTRON_POLL_INTERVAL:-120s}"
+      NEUTRON_RATE_LIMIT: "${NEUTRON_RATE_LIMIT:-2}"
+      NEUTRON_RATE_BURST: "${NEUTRON_RATE_BURST:-5}"
+      NEUTRON_BODY_CACHE_MB: "${NEUTRON_BODY_CACHE_MB:-128}"
+      NEUTRON_MAX_BODY_SEARCH: "${NEUTRON_MAX_BODY_SEARCH:-200}"
+      NEUTRON_DEBUG: "${NEUTRON_DEBUG:-false}"
+    volumes:
+      # Place sessions.json (from `neutron-bridge auth <user>`) in this directory.
+      - ./data:/data

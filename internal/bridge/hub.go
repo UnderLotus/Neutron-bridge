@@ -1,0 +1,938 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"golang.org/x/sync/singleflight"
+
+	"github.com/UnderLotus/Neutron-bridge/internal/uidmap"
+)
+
+const (
+	defaultPollInterval = 120 * time.Second
+	defaultPollJitter   = 15 * time.Second
+	listPageSize        = 150
+	maxFolderMessages   = 50_000
+	maxScanRetries      = 2
+)
+
+type HubOptions struct {
+	ConfigDir      string // empty uses an in-memory UID map
+	BodyCacheBytes int64
+	PollInterval   time.Duration
+	PollJitter     time.Duration
+	Now            func() time.Time
+	DebugLog       io.Writer
+}
+
+// AccountHub owns one shared ActiveAccount per authenticated username across both
+// IMAP and SMTP listeners so single-use refresh tokens are never contested.
+type AccountHub struct {
+	backend Backend
+	opts    HubOptions
+
+	mu       sync.Mutex
+	accounts map[string]*ActiveAccount
+	openSF   singleflight.Group
+	closed   bool
+}
+
+func NewAccountHub(backend Backend, opts HubOptions) *AccountHub {
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = defaultPollInterval
+	}
+	if opts.PollJitter < 0 {
+		opts.PollJitter = 0
+	}
+	if opts.PollJitter == 0 && opts.PollInterval == defaultPollInterval {
+		opts.PollJitter = defaultPollJitter
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &AccountHub{
+		backend:  backend,
+		opts:     opts,
+		accounts: make(map[string]*ActiveAccount),
+	}
+}
+
+// Login coalesces concurrent first-opens via singleflight while verifying every caller's password.
+func (h *AccountHub) Login(ctx context.Context, username, password string) (*ActiveAccount, error) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" || password == "" {
+		return nil, ErrUnauthorized
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, ErrAccountClosed
+	}
+	if existing, ok := h.accounts[key]; ok {
+		h.mu.Unlock()
+		if !existing.acc.VerifyPassword(password) {
+			return nil, ErrUnauthorized
+		}
+		if err := existing.acc.DegradedErr(); err != nil {
+			return nil, err
+		}
+		return existing, nil
+	}
+	h.mu.Unlock()
+
+	v, err, _ := h.openSF.Do(key, func() (any, error) {
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			return nil, ErrAccountClosed
+		}
+		if existing, ok := h.accounts[key]; ok {
+			h.mu.Unlock()
+			return existing, nil
+		}
+		h.mu.Unlock()
+
+		acc, err := h.backend.OpenAccount(ctx, username, password)
+		if err != nil {
+			return nil, err
+		}
+		uids, err := uidmap.OpenWithClock(h.opts.ConfigDir, acc.AccountID(), h.opts.Now)
+		if err != nil {
+			_ = acc.Close()
+			return nil, err
+		}
+		active := newActiveAccount(acc, uids, h.opts)
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			_ = active.Close()
+			return nil, ErrAccountClosed
+		}
+		h.accounts[key] = active
+		h.mu.Unlock()
+		return active, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	active := v.(*ActiveAccount)
+	if !active.acc.VerifyPassword(password) {
+		return nil, ErrUnauthorized
+	}
+	if err := active.acc.DegradedErr(); err != nil {
+		return nil, err
+	}
+	return active, nil
+}
+
+func (h *AccountHub) Close() error {
+	h.mu.Lock()
+	h.closed = true
+	accs := make([]*ActiveAccount, 0, len(h.accounts))
+	for _, a := range h.accounts {
+		accs = append(accs, a)
+	}
+	h.accounts = make(map[string]*ActiveAccount)
+	h.mu.Unlock()
+
+	var firstErr error
+	for _, a := range accs {
+		if err := a.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// FolderMsg entries in FolderState.msgs are strictly sorted by UID ascending.
+type FolderMsg struct {
+	UID     imap.UID
+	Meta    MessageMeta
+	Deleted bool
+}
+
+// Lock ordering: hub.mu -> account.eventMu -> folder.loadMu -> account.mu -> folder.mu -> uidmap.mu.
+type FolderState struct {
+	LabelID string
+
+	loadMu         sync.Mutex
+	mu             sync.Mutex
+	loaded         bool
+	complete       bool
+	validity       uint32
+	msgs           []FolderMsg
+	view           *MailboxView
+	oversizedUntil time.Time
+}
+
+type ActiveAccount struct {
+	acc       Account
+	uids      *uidmap.Store
+	bodyCache *BodyCache
+	sentLog   *SentLog
+	opts      HubOptions
+
+	// eventMu serializes event-cursor progression with cold-load publication so a
+	// concurrent poll can never advance the cursor past an unloaded folder.
+	eventMu     sync.Mutex
+	eventCursor string
+
+	mu         sync.Mutex
+	folders    map[string]*FolderState
+	folderDefs []Folder
+	pollerOn   bool
+	clients    int
+	lastPollAt time.Time
+
+	pollWake   chan struct{}
+	pollCtx    context.Context
+	pollCancel context.CancelFunc
+	pollWG     sync.WaitGroup
+	closeOnce  sync.Once
+}
+
+func newActiveAccount(acc Account, uids *uidmap.Store, opts HubOptions) *ActiveAccount {
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	return &ActiveAccount{
+		acc:        acc,
+		uids:       uids,
+		bodyCache:  NewBodyCache(opts.BodyCacheBytes),
+		sentLog:    NewSentLog(opts.Now),
+		opts:       opts,
+		folders:    make(map[string]*FolderState),
+		pollWake:   make(chan struct{}, 1),
+		pollCtx:    pollCtx,
+		pollCancel: pollCancel,
+	}
+}
+
+func (a *ActiveAccount) now() time.Time {
+	if a.opts.Now != nil {
+		return a.opts.Now()
+	}
+	return time.Now()
+}
+
+func (a *ActiveAccount) debugf(format string, args ...any) {
+	if a.opts.DebugLog == nil {
+		return
+	}
+	fmt.Fprintf(a.opts.DebugLog, "[bridge] "+format+"\n", args...)
+}
+
+func (a *ActiveAccount) AttachClient() {
+	a.mu.Lock()
+	a.clients++
+	n := a.clients
+	wake := n == 1
+	a.mu.Unlock()
+	if wake {
+		a.debugf("poller resumed (clients=%d)", n)
+		select {
+		case a.pollWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *ActiveAccount) DetachClient() {
+	a.mu.Lock()
+	if a.clients > 0 {
+		a.clients--
+	}
+	n := a.clients
+	a.mu.Unlock()
+	if n == 0 {
+		a.debugf("poller paused (0 clients)")
+	}
+}
+
+func (a *ActiveAccount) hasClients() bool {
+	a.mu.Lock()
+	n := a.clients
+	a.mu.Unlock()
+	return n > 0
+}
+
+func (a *ActiveAccount) Account() Account      { return a.acc }
+func (a *ActiveAccount) UIDs() *uidmap.Store   { return a.uids }
+func (a *ActiveAccount) BodyCache() *BodyCache { return a.bodyCache }
+func (a *ActiveAccount) SentLog() *SentLog     { return a.sentLog }
+func (a *ActiveAccount) Username() string      { return a.acc.Username() }
+func (a *ActiveAccount) DegradedErr() error    { return a.acc.DegradedErr() }
+
+func (a *ActiveAccount) Folders(ctx context.Context) ([]Folder, error) {
+	if err := a.acc.DegradedErr(); err != nil {
+		return nil, err
+	}
+	defs, err := a.acc.Folders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.folderDefs = defs
+	a.mu.Unlock()
+	return defs, nil
+}
+
+func (a *ActiveAccount) FindFolder(ctx context.Context, mailbox string) (Folder, bool, error) {
+	a.mu.Lock()
+	defs := slices.Clone(a.folderDefs)
+	a.mu.Unlock()
+	if len(defs) == 0 {
+		var err error
+		defs, err = a.Folders(ctx)
+		if err != nil {
+			return Folder{}, false, err
+		}
+	}
+	for _, f := range defs {
+		if f.Name == mailbox || (strings.EqualFold(mailbox, "INBOX") && strings.EqualFold(f.Name, "INBOX")) {
+			return f, true, nil
+		}
+	}
+	defs, err := a.Folders(ctx)
+	if err != nil {
+		return Folder{}, false, err
+	}
+	for _, f := range defs {
+		if f.Name == mailbox || (strings.EqualFold(mailbox, "INBOX") && strings.EqualFold(f.Name, "INBOX")) {
+			return f, true, nil
+		}
+	}
+	return Folder{}, false, nil
+}
+
+func (a *ActiveAccount) FolderState(labelID string) *FolderState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fs, ok := a.folders[labelID]
+	if !ok {
+		fs = &FolderState{LabelID: labelID}
+		a.folders[labelID] = fs
+	}
+	return fs
+}
+
+func (a *ActiveAccount) EnsurePoller(ctx context.Context) error {
+	a.mu.Lock()
+	if a.pollerOn {
+		a.mu.Unlock()
+		return nil
+	}
+	a.mu.Unlock()
+
+	a.eventMu.Lock()
+	if a.eventCursor == "" {
+		latest, err := a.acc.LatestEventID(ctx)
+		if err != nil {
+			a.eventMu.Unlock()
+			return err
+		}
+		a.eventCursor = latest
+	}
+	a.eventMu.Unlock()
+
+	a.mu.Lock()
+	if a.pollerOn {
+		a.mu.Unlock()
+		return nil
+	}
+	a.pollerOn = true
+	if a.lastPollAt.IsZero() {
+		a.lastPollAt = a.now()
+	}
+	a.pollWG.Add(1)
+	go a.pollLoop()
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *ActiveAccount) pollLoop() {
+	defer a.pollWG.Done()
+	const maxBackoff = 15 * time.Minute
+	failStreak := 0
+
+	for {
+		for !a.hasClients() {
+			select {
+			case <-a.pollCtx.Done():
+				return
+			case <-a.pollWake:
+			}
+		}
+
+		wait := a.nextPollWait(failStreak, maxBackoff)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-a.pollCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		if !a.hasClients() {
+			continue
+		}
+		if a.acc.DegradedErr() != nil {
+			return
+		}
+		if err := a.PollEventsOnce(a.pollCtx); err != nil {
+			failStreak++
+			a.debugf("poll failed (streak=%d)", failStreak)
+		} else {
+			failStreak = 0
+		}
+	}
+}
+
+func (a *ActiveAccount) nextPollWait(failStreak int, maxBackoff time.Duration) time.Duration {
+	base := a.opts.PollInterval
+	if base <= 0 {
+		base = 45 * time.Second
+	}
+	if failStreak > 0 {
+		shift := failStreak
+		if shift > 5 {
+			shift = 5
+		}
+		wait := base << shift
+		if wait > maxBackoff {
+			wait = maxBackoff
+		}
+		if a.opts.PollJitter > 0 {
+			wait += time.Duration(rand.Int64N(int64(a.opts.PollJitter)))
+		}
+		return wait
+	}
+
+	a.mu.Lock()
+	last := a.lastPollAt
+	a.mu.Unlock()
+	if !last.IsZero() {
+		elapsed := a.now().Sub(last)
+		if elapsed >= base {
+			return 0
+		}
+		base -= elapsed
+	}
+	if a.opts.PollJitter > 0 {
+		base += time.Duration(rand.Int64N(int64(a.opts.PollJitter)))
+	}
+	return base
+}
+
+func (a *ActiveAccount) PollEventsOnce(ctx context.Context) error {
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	err := a.pollEventsLocked(ctx)
+	if err == nil {
+		a.mu.Lock()
+		a.lastPollAt = a.now()
+		a.mu.Unlock()
+	}
+	return err
+}
+
+func (a *ActiveAccount) pollEventsLocked(ctx context.Context) error {
+	if err := a.acc.DegradedErr(); err != nil {
+		return err
+	}
+	if a.eventCursor == "" {
+		latest, err := a.acc.LatestEventID(ctx)
+		if err != nil {
+			return err
+		}
+		a.eventCursor = latest
+	}
+
+	// go-proton-api GetEvent already batches up to 50 event pages internally.
+	const maxBatches = 5
+	for i := 0; i < maxBatches; i++ {
+		prevCursor := a.eventCursor
+		batch, err := a.acc.EventsSince(ctx, prevCursor)
+		if err != nil {
+			return err
+		}
+		if batch.RefreshMail {
+			if err := a.refreshAllLoadedFoldersLocked(ctx); err != nil {
+				return err
+			}
+		} else if len(batch.Messages) > 0 {
+			if err := a.ApplyEvents(batch.Messages, nil); err != nil {
+				return err
+			}
+		}
+		if batch.NextEventID != "" {
+			a.eventCursor = batch.NextEventID
+		}
+		if !batch.More || batch.NextEventID == "" || batch.NextEventID == prevCursor {
+			break
+		}
+	}
+	return nil
+}
+
+func (a *ActiveAccount) refreshAllLoadedFoldersLocked(ctx context.Context) error {
+	a.mu.Lock()
+	loaded := make([]*FolderState, 0, len(a.folders))
+	for _, f := range a.folders {
+		f.mu.Lock()
+		isLoaded := f.loaded
+		f.mu.Unlock()
+		if isLoaded {
+			loaded = append(loaded, f)
+		}
+	}
+	a.mu.Unlock()
+
+	for _, f := range loaded {
+		if err := a.reloadFolderLocked(ctx, f.LabelID, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *ActiveAccount) EnsureFolderLoaded(ctx context.Context, labelID string) (*FolderState, error) {
+	fs := a.FolderState(labelID)
+	fs.mu.Lock()
+	ready := fs.loaded && fs.complete
+	fs.mu.Unlock()
+	if ready {
+		return fs, nil
+	}
+	if err := a.reloadFolder(ctx, labelID, false); err != nil {
+		return nil, err
+	}
+	return fs, nil
+}
+
+// ReloadFolder forces an event-cursor fenced reload of labelID.
+// Partial listings (page error, 50k cap, mid-load refresh, or unstable multi-page
+// offset shift) NEVER emit EXPUNGE or overwrite a prior complete view.
+func (a *ActiveAccount) ReloadFolder(ctx context.Context, labelID string) error {
+	return a.reloadFolder(ctx, labelID, true)
+}
+
+func (a *ActiveAccount) reloadFolder(ctx context.Context, labelID string, force bool) error {
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	return a.reloadFolderLocked(ctx, labelID, force)
+}
+
+// reloadFolderLocked requires caller to hold a.eventMu so eventCursor cannot outrun
+// cold folder publication.
+func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, force bool) error {
+	if err := a.acc.DegradedErr(); err != nil {
+		return err
+	}
+	fs := a.FolderState(labelID)
+	fs.loadMu.Lock()
+	defer fs.loadMu.Unlock()
+
+	fs.mu.Lock()
+	ready := fs.loaded && fs.complete
+	oversized := !fs.oversizedUntil.IsZero() && a.now().Before(fs.oversizedUntil)
+	fs.mu.Unlock()
+	if oversized {
+		a.debugf("reload folder label=%s skipped: oversized cooldown active", labelID)
+		return fmt.Errorf("folder %s exceeds %d message safety cap; refusing incomplete view", labelID, maxFolderMessages)
+	}
+	if !force && ready {
+		return nil
+	}
+
+	var (
+		byID         map[string]MessageMeta
+		reconciledTo string
+	)
+	reloadStart := a.now()
+	totalPages := 0
+
+	for attempt := 0; attempt <= maxScanRetries; attempt++ {
+		fenceCursor, err := a.acc.LatestEventID(ctx)
+		if err != nil {
+			return fmt.Errorf("fence LatestEventID: %w", err)
+		}
+
+		byID = make(map[string]MessageMeta)
+		pagesFetched := 0
+		for page := 0; ; page++ {
+			total, metas, err := a.acc.ListMetadataPage(ctx, labelID, page, listPageSize)
+			if err != nil {
+				return fmt.Errorf("list folder %s page %d: %w", labelID, page, err)
+			}
+			pagesFetched++
+			totalPages++
+			for _, m := range metas {
+				byID[m.ID] = cloneMeta(m)
+			}
+			if len(byID) > maxFolderMessages {
+				fs.mu.Lock()
+				fs.oversizedUntil = a.now().Add(5 * time.Minute)
+				fs.mu.Unlock()
+				a.debugf("reload folder label=%s aborted: exceeded %d cap", labelID, maxFolderMessages)
+				return fmt.Errorf("folder %s exceeds %d message safety cap; refusing incomplete view", labelID, maxFolderMessages)
+			}
+			if len(metas) == 0 || len(metas) < listPageSize || (total >= 0 && len(byID) >= total) {
+				break
+			}
+		}
+
+		cursor := fenceCursor
+		sawRefresh := false
+		sawRemovalDuringMultiPage := false
+		moreRemaining := false
+		for i := 0; i < 5; i++ {
+			prevCursor := cursor
+			batch, err := a.acc.EventsSince(ctx, prevCursor)
+			if err != nil {
+				return fmt.Errorf("reconcile fenced events: %w", err)
+			}
+			if batch.RefreshMail {
+				sawRefresh = true
+				break
+			}
+			for _, ev := range batch.Messages {
+				switch ev.Action {
+				case EventDelete:
+					if pagesFetched > 1 {
+						sawRemovalDuringMultiPage = true
+					}
+					delete(byID, ev.ID)
+				case EventCreate:
+					if ev.Meta != nil && ev.Meta.HasLabel(labelID) {
+						byID[ev.ID] = cloneMeta(*ev.Meta)
+					}
+				case EventUpdate:
+					if ev.Meta == nil {
+						if pagesFetched > 1 {
+							sawRemovalDuringMultiPage = true
+						}
+						continue
+					}
+					if ev.Meta.HasLabel(labelID) {
+						byID[ev.ID] = cloneMeta(*ev.Meta)
+					} else {
+						if pagesFetched > 1 {
+							sawRemovalDuringMultiPage = true
+						}
+						delete(byID, ev.ID)
+					}
+				}
+			}
+			if batch.NextEventID != "" {
+				cursor = batch.NextEventID
+			}
+			if !batch.More {
+				moreRemaining = false
+				break
+			}
+			moreRemaining = true
+			if batch.NextEventID == "" || batch.NextEventID == prevCursor {
+				break
+			}
+		}
+
+		if moreRemaining {
+			return fmt.Errorf("folder %s event reconciliation exceeded batch limit; refusing incomplete view", labelID)
+		}
+
+		// If a multi-page offset scan observed a removal or refresh mid-flight,
+		// offset pagination could have skipped an item on a later page: retry scan.
+		if sawRefresh || sawRemovalDuringMultiPage {
+			if attempt < maxScanRetries {
+				a.debugf("reload folder label=%s retrying scan (attempt=%d refresh=%v removal=%v)", labelID, attempt+1, sawRefresh, sawRemovalDuringMultiPage)
+				continue
+			}
+			return fmt.Errorf("folder %s changed during multi-page scan; refusing incomplete view", labelID)
+		}
+
+		reconciledTo = cursor
+		a.debugf("reload folder label=%s complete: msgs=%d pages=%d dur=%s", labelID, len(byID), totalPages, a.now().Sub(reloadStart).Round(time.Millisecond))
+		break
+	}
+
+	// Sort ascending by (Time, ID) so new UIDs follow chronological arrival order.
+	sorted := make([]MessageMeta, 0, len(byID))
+	for _, m := range byID {
+		sorted = append(sorted, m)
+	}
+	slices.SortFunc(sorted, func(x, y MessageMeta) int {
+		if x.Time.Before(y.Time) {
+			return -1
+		}
+		if x.Time.After(y.Time) {
+			return 1
+		}
+		return strings.Compare(x.ID, y.ID)
+	})
+
+	msgIDs := make([]string, len(sorted))
+	for i, m := range sorted {
+		msgIDs[i] = m.ID
+	}
+
+	// Persist UID assignments AND prune any offline-deleted stale UIDs BEFORE publishing.
+	uids, validity, err := a.uids.ReconcileAssign(labelID, msgIDs)
+	if err != nil {
+		return fmt.Errorf("persist uids for %s: %w", labelID, err)
+	}
+
+	nextList := make([]FolderMsg, len(sorted))
+	for i, m := range sorted {
+		nextList[i] = FolderMsg{
+			UID:  imap.UID(uids[i]),
+			Meta: cloneMeta(m),
+		}
+	}
+	slices.SortFunc(nextList, func(x, y FolderMsg) int {
+		if x.UID < y.UID {
+			return -1
+		}
+		if x.UID > y.UID {
+			return 1
+		}
+		return 0
+	})
+
+	// Commit under folder.mu while still holding eventMu so no poll can slip between
+	// reconciledTo and publication.
+	fs.mu.Lock()
+	if !fs.loaded {
+		fs.validity = validity
+		fs.msgs = nextList
+		fs.view = NewMailboxView(uint32(len(nextList)))
+		fs.loaded = true
+		fs.complete = true
+		fs.mu.Unlock()
+		if a.eventCursor == "" {
+			a.eventCursor = reconciledTo
+		}
+		return nil
+	}
+
+	deletedSet := make(map[string]bool)
+	for _, m := range fs.msgs {
+		if m.Deleted {
+			deletedSet[m.Meta.ID] = true
+		}
+	}
+	for i := range nextList {
+		nextList[i].Deleted = deletedSet[nextList[i].Meta.ID]
+	}
+
+	present := make(map[string]bool, len(nextList))
+	for _, m := range nextList {
+		present[m.Meta.ID] = true
+	}
+
+	// Expunge highest seqNum first so lower seqNums remain valid.
+	for i := len(fs.msgs) - 1; i >= 0; i-- {
+		if !present[fs.msgs[i].Meta.ID] {
+			seqNum := uint32(i + 1)
+			fs.msgs = append(fs.msgs[:i], fs.msgs[i+1:]...)
+			fs.view.QueueExpunge(seqNum)
+		}
+	}
+
+	byExisting := make(map[string]int, len(fs.msgs))
+	for i, m := range fs.msgs {
+		byExisting[m.Meta.ID] = i
+	}
+	var additions []FolderMsg
+	for _, nm := range nextList {
+		if idx, ok := byExisting[nm.Meta.ID]; ok {
+			oldFlags := fs.msgs[idx].Meta.Flags(fs.msgs[idx].Deleted)
+			fs.msgs[idx].Meta = cloneMeta(nm.Meta)
+			newFlags := fs.msgs[idx].Meta.Flags(fs.msgs[idx].Deleted)
+			if !slices.Equal(oldFlags, newFlags) {
+				fs.view.QueueMessageFlags(uint32(idx+1), fs.msgs[idx].UID, newFlags, nil)
+			}
+		} else {
+			additions = append(additions, nm)
+		}
+	}
+
+	for _, add := range additions {
+		fs.msgs = append(fs.msgs, add)
+		fs.view.QueueNumMessages(uint32(len(fs.msgs)))
+	}
+	fs.validity = validity
+	fs.complete = true
+	fs.mu.Unlock()
+	return nil
+}
+
+func (a *ActiveAccount) ApplyEvents(events []MessageEvent, source *SessionView) error {
+	if len(events) == 0 {
+		return nil
+	}
+	for _, ev := range events {
+		if ev.Action == EventDelete {
+			a.bodyCache.Delete(ev.ID)
+		}
+	}
+
+	a.mu.Lock()
+	folders := make([]*FolderState, 0, len(a.folders))
+	for _, f := range a.folders {
+		folders = append(folders, f)
+	}
+	a.mu.Unlock()
+
+	for _, fs := range folders {
+		if err := a.applyEventsToFolder(fs, events, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *ActiveAccount) applyEventsToFolder(fs *FolderState, events []MessageEvent, source *SessionView) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	if !fs.loaded || fs.view == nil {
+		return nil
+	}
+
+	type actionKind int
+	const (
+		actNone actionKind = iota
+		actRemove
+		actUpsert
+	)
+	type effect struct {
+		kind actionKind
+		meta MessageMeta
+	}
+	effects := make(map[string]effect)
+	order := make([]string, 0, len(events))
+	for _, ev := range events {
+		if _, seen := effects[ev.ID]; !seen {
+			order = append(order, ev.ID)
+		}
+		switch ev.Action {
+		case EventDelete:
+			effects[ev.ID] = effect{kind: actRemove}
+		case EventCreate, EventUpdate:
+			if ev.Meta == nil {
+				continue
+			}
+			if ev.Meta.HasLabel(fs.LabelID) {
+				effects[ev.ID] = effect{kind: actUpsert, meta: cloneMeta(*ev.Meta)}
+			} else {
+				effects[ev.ID] = effect{kind: actRemove}
+			}
+		}
+	}
+
+	var toForget []string
+	for i := len(fs.msgs) - 1; i >= 0; i-- {
+		if eff, ok := effects[fs.msgs[i].Meta.ID]; ok && eff.kind == actRemove {
+			toForget = append(toForget, fs.msgs[i].Meta.ID)
+		}
+	}
+
+	existingSet := make(map[string]bool, len(fs.msgs))
+	for _, m := range fs.msgs {
+		existingSet[m.Meta.ID] = true
+	}
+	var newIDs []string
+	var newMetas []MessageMeta
+	for _, id := range order {
+		eff := effects[id]
+		if eff.kind == actUpsert && !existingSet[id] {
+			newIDs = append(newIDs, id)
+			newMetas = append(newMetas, eff.meta)
+		}
+	}
+
+	if len(toForget) > 0 {
+		if err := a.uids.Forget(fs.LabelID, toForget...); err != nil {
+			return err
+		}
+	}
+	var newUIDs []uint32
+	if len(newIDs) > 0 {
+		var err error
+		newUIDs, _, err = a.uids.AssignBatch(fs.LabelID, newIDs)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Expunge highest seqNum first so lower seqNums remain valid.
+	for i := len(fs.msgs) - 1; i >= 0; i-- {
+		if eff, ok := effects[fs.msgs[i].Meta.ID]; ok && eff.kind == actRemove {
+			seqNum := uint32(i + 1)
+			fs.msgs = append(fs.msgs[:i], fs.msgs[i+1:]...)
+			fs.view.QueueExpunge(seqNum)
+		}
+	}
+
+	for i := range fs.msgs {
+		eff, ok := effects[fs.msgs[i].Meta.ID]
+		if !ok || eff.kind != actUpsert {
+			continue
+		}
+		oldFlags := fs.msgs[i].Meta.Flags(fs.msgs[i].Deleted)
+		fs.msgs[i].Meta = cloneMeta(eff.meta)
+		newFlags := fs.msgs[i].Meta.Flags(fs.msgs[i].Deleted)
+		if !slices.Equal(oldFlags, newFlags) {
+			fs.view.QueueMessageFlags(uint32(i+1), fs.msgs[i].UID, newFlags, source)
+		}
+	}
+
+	for i, meta := range newMetas {
+		fs.msgs = append(fs.msgs, FolderMsg{
+			UID:  imap.UID(newUIDs[i]),
+			Meta: cloneMeta(meta),
+		})
+		fs.view.QueueNumMessages(uint32(len(fs.msgs)))
+	}
+	return nil
+}
+
+func (a *ActiveAccount) FetchRawRFC822(ctx context.Context, msgID string) ([]byte, error) {
+	if err := a.acc.DegradedErr(); err != nil {
+		return nil, err
+	}
+	return a.bodyCache.GetOrLoad(ctx, msgID, func(loadCtx context.Context) ([]byte, error) {
+		return a.acc.FetchRawRFC822(loadCtx, msgID)
+	})
+}
+
+func (f *FolderState) WithLock(fn func(validity uint32, msgs []FolderMsg, view *MailboxView)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f.validity, f.msgs, f.view)
+}
+
+func (f *FolderState) WithLockMut(fn func(validity uint32, msgs *[]FolderMsg, view *MailboxView) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fn(f.validity, &f.msgs, f.view)
+}
+
+func (a *ActiveAccount) Close() error {
+	var err error
+	a.closeOnce.Do(func() {
+		a.pollCancel()
+		a.pollWG.Wait()
+		err = a.acc.Close()
+	})
+	return err
+}
