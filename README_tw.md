@@ -17,7 +17,7 @@
 - **IMAP4rev1**：支援 `IDLE`、`UIDPLUS`、`MOVE`、`UNSELECT`、`NAMESPACE`、`SPECIAL-USE`、`LIST-EXTENDED`、`LIST-STATUS`。持久化 per-folder UID（`uidmap-<account>.json`）、獨立遞增 `UIDVALIDITY` 高水位（`uidvalidity-<account>.json`）、保留原始 `In-Reply-To`/`References`/`Message-ID` 討論串標頭，並以有上限的記憶體 LRU 快取（`--body-cache-mb`，預設 `128 MiB`）搭配 `singleflight` 合併重複下載。
 - **SMTP**：嚴格依 `RCPT TO` 路由、隔離 `Bcc`、`GetPublicKeys` 錯誤或收件人金鑰非活躍時 fail-closed、`SendDraft` 斷線／模糊 5xx 時以 draft ID 對帳，並以內容雜湊對即時 `APPEND Sent` 去重。
 - **限速與重試**：每帳號獨立 token-bucket（`--rate-limit 2`、`--rate-burst 5`）、單一 transport 共用可取消 HTTP `429 Retry-After` 冷卻（跨重連保留、遵守伺服器等待時間並對缺標頭連續 429 遞增退避）、帶隨機抖動的事件輪詢（`--poll-interval 120s` + 最多 `15s`，無 IMAP 連線時自動暫停且遇錯指數退避）、併發 401 token 輪換合併、metadata `Stale` 重試上限，以及僅重試冪等請求（`GET`/`HEAD` 與標記／標籤 `PUT`，不盲目重送 `POST`）。
-- **安全模式**：`--read-only` 封鎖所有 IMAP 寫入、抑制隱性 `\Seen` 並停用 SMTP（`EXAMINE` 僅保護當下選取的信箱）。`--no-sync-seen` 停止寫回 `\Seen`。`EXPUNGE` 於 `Trash`/`Spam`/`Drafts` 永久刪除、於 `Starred`/`All Mail`/`Labels/*` 移除標籤、於專屬資料夾（`INBOX`/`Archive`/`Sent`/自訂資料夾）移至 `Trash`。
+- **安全模式**：`--read-only` 封鎖所有 IMAP 寫入、抑制隱性 `\Seen` 並停用 SMTP（`EXAMINE` 僅保護當下選取的信箱）。`--no-sync-seen` 停止寫回 `\Seen`。`EXPUNGE` 僅於 `Trash`/`Drafts` 永久刪除（且先對齊事件並重驗最新標籤與草稿版本）、於 `Starred`/`Labels/*` 移除標籤、於專屬資料夾（`INBOX`/`Archive`/`Sent`/`Spam`/自訂資料夾）移至 `Trash`，虛擬視圖 `All Mail` 禁止破壞性刪除／移動。
 - **磁碟安全**：磁碟不存原始登入／信箱密碼，也不落地明文郵件。`sessions.json` 以隨機 bridge password（不存磁碟）透過 XChaCha20-Poly1305 加密 `SaltedKeyPass` 與 token（頂層帳號名稱鍵為明文供 `status` 列舉）；`neutron-bridge.lock` 防止跨程序搶用單次 refresh token。
 
 ## 建置

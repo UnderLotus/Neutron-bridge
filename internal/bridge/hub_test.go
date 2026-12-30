@@ -229,6 +229,97 @@ func TestBodyCacheMessageReserveAndNoAttachmentStarvation(t *testing.T) {
 	}
 }
 
+type aliasAccountBackend struct {
+	accounts map[string]*MemoryAccount
+}
+
+func (b *aliasAccountBackend) ListUsernames() ([]string, error) { return nil, nil }
+func (b *aliasAccountBackend) OpenAccount(_ context.Context, username, password string) (Account, error) {
+	a, ok := b.accounts[username]
+	if !ok || !a.VerifyPassword(password) {
+		return nil, ErrUnauthorized
+	}
+	return a, nil
+}
+
+func TestAccountHubRejectsDuplicateAccountIDUnderAlias(t *testing.T) {
+	a1 := NewMemoryAccount("alice", "pw1")
+	a2 := NewMemoryAccount("alice@proton.me", "pw2")
+	a2.accountID = a1.accountID // same Proton User ID under two login aliases
+
+	be := &aliasAccountBackend{
+		accounts: map[string]*MemoryAccount{
+			"alice":           a1,
+			"alice@proton.me": a2,
+		},
+	}
+	hub := NewAccountHub(be, HubOptions{PollInterval: time.Hour})
+	defer hub.Close()
+
+	if _, err := hub.Login(context.Background(), "alice", "pw1"); err != nil {
+		t.Fatalf("first Login: %v", err)
+	}
+	if _, err := hub.Login(context.Background(), "alice@proton.me", "pw2"); !errors.Is(err, ErrAccountAlreadyOpen) {
+		t.Fatalf("second Login under same AccountID = %v, want ErrAccountAlreadyOpen", err)
+	}
+}
+
+func TestBodyCacheDeleteBlocksStaleInFlightPublication(t *testing.T) {
+	c := NewBodyCache(4096)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		_, _ = c.GetOrLoadMessage(context.Background(), "d1", func(context.Context) (*MessageContent, error) {
+			close(started)
+			<-release
+			return &MessageContent{ID: "d1", FullRFC822: []byte("stale-v1")}, nil
+		})
+	}()
+
+	<-started
+	c.Delete("d1")
+
+	// A concurrent post-delete load must NOT coalesce onto the pre-delete singleflight call.
+	got, err := c.GetOrLoadMessage(context.Background(), "d1", func(context.Context) (*MessageContent, error) {
+		return &MessageContent{ID: "d1", FullRFC822: []byte("fresh-v2")}, nil
+	})
+	if err != nil || string(got.FullRFC822) != "fresh-v2" {
+		t.Fatalf("post-delete load = (%+v, %v), want fresh-v2", got, err)
+	}
+
+	// Release stale v1 load: it must NOT overwrite fresh-v2 in cache.
+	close(release)
+	<-done
+	cached, ok := c.GetMessage("d1")
+	if !ok || string(cached.FullRFC822) != "fresh-v2" {
+		t.Fatalf("cached after late v1 release = (%+v, %v), want fresh-v2", cached, ok)
+	}
+
+	// Also verify attachment in-flight load cannot repopulate after Delete.
+	attStarted := make(chan struct{})
+	attRelease := make(chan struct{})
+	attDone := make(chan struct{})
+	go func() {
+		defer close(attDone)
+		_, _ = c.GetOrLoadAttachment(context.Background(), "d2", "a1", func(context.Context) ([]byte, error) {
+			close(attStarted)
+			<-attRelease
+			return []byte("stale-att"), nil
+		})
+	}()
+	<-attStarted
+	c.Delete("d2")
+	close(attRelease)
+	<-attDone
+	if _, ok := c.GetAttachment("d2", "a1"); ok {
+		t.Fatal("stale in-flight attachment was cached after Delete")
+	}
+}
+
 func TestSentLogMatchesOnlyConfidentCorrelations(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	log := NewSentLog(func() time.Time { return now })

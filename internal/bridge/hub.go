@@ -41,10 +41,12 @@ type AccountHub struct {
 	backend Backend
 	opts    HubOptions
 
-	mu       sync.Mutex
-	accounts map[string]*ActiveAccount
-	openSF   singleflight.Group
-	closed   bool
+	mu          sync.Mutex
+	accounts    map[string]*ActiveAccount
+	byAccountID map[string]*ActiveAccount
+	openingIDs  map[string]bool
+	openSF      singleflight.Group
+	closed      bool
 }
 
 func NewAccountHub(backend Backend, opts HubOptions) *AccountHub {
@@ -61,9 +63,11 @@ func NewAccountHub(backend Backend, opts HubOptions) *AccountHub {
 		opts.Now = time.Now
 	}
 	return &AccountHub{
-		backend:  backend,
-		opts:     opts,
-		accounts: make(map[string]*ActiveAccount),
+		backend:     backend,
+		opts:        opts,
+		accounts:    make(map[string]*ActiveAccount),
+		byAccountID: make(map[string]*ActiveAccount),
+		openingIDs:  make(map[string]bool),
 	}
 }
 
@@ -107,19 +111,40 @@ func (h *AccountHub) Login(ctx context.Context, username, password string) (*Act
 		if err != nil {
 			return nil, err
 		}
-		uids, err := uidmap.OpenWithClock(h.opts.ConfigDir, acc.AccountID(), h.opts.Now)
+		accID := acc.AccountID()
+
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			_ = acc.Close()
+			return nil, ErrAccountClosed
+		}
+		if _, dup := h.byAccountID[accID]; dup || h.openingIDs[accID] {
+			h.mu.Unlock()
+			_ = acc.Close()
+			return nil, fmt.Errorf("%w (%s)", ErrAccountAlreadyOpen, accID)
+		}
+		h.openingIDs[accID] = true
+		h.mu.Unlock()
+
+		uids, err := uidmap.OpenWithClock(h.opts.ConfigDir, accID, h.opts.Now)
 		if err != nil {
+			h.mu.Lock()
+			delete(h.openingIDs, accID)
+			h.mu.Unlock()
 			_ = acc.Close()
 			return nil, err
 		}
 		active := newActiveAccount(acc, uids, h.opts)
 		h.mu.Lock()
+		delete(h.openingIDs, accID)
 		if h.closed {
 			h.mu.Unlock()
 			_ = active.Close()
 			return nil, ErrAccountClosed
 		}
 		h.accounts[key] = active
+		h.byAccountID[accID] = active
 		h.mu.Unlock()
 		return active, nil
 	})
@@ -144,6 +169,7 @@ func (h *AccountHub) Close() error {
 		accs = append(accs, a)
 	}
 	h.accounts = make(map[string]*ActiveAccount)
+	h.byAccountID = make(map[string]*ActiveAccount)
 	h.mu.Unlock()
 
 	var firstErr error
@@ -453,7 +479,7 @@ func (a *ActiveAccount) nextPollWait(failStreak int, maxBackoff time.Duration) t
 func (a *ActiveAccount) PollEventsOnce(ctx context.Context) error {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
-	err := a.pollEventsLocked(ctx)
+	err := a.pollEventsLocked(ctx, false)
 	if err == nil {
 		a.mu.Lock()
 		a.lastPollAt = a.now()
@@ -462,7 +488,28 @@ func (a *ActiveAccount) PollEventsOnce(ctx context.Context) error {
 	return err
 }
 
-func (a *ActiveAccount) pollEventsLocked(ctx context.Context) error {
+// PollEventsDrained drains pending events and fails closed with ErrEventsIncomplete
+// if the event stream still reports More or stalls before catching up.
+func (a *ActiveAccount) PollEventsDrained(ctx context.Context) error {
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	err := a.pollEventsLocked(ctx, true)
+	if err == nil {
+		a.mu.Lock()
+		a.lastPollAt = a.now()
+		a.mu.Unlock()
+	}
+	return err
+}
+
+// WithEventLock serializes destructive operations against event publication and reloads.
+func (a *ActiveAccount) WithEventLock(fn func() error) error {
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	return fn()
+}
+
+func (a *ActiveAccount) pollEventsLocked(ctx context.Context, requireComplete bool) error {
 	if err := a.acc.DegradedErr(); err != nil {
 		return err
 	}
@@ -494,9 +541,18 @@ func (a *ActiveAccount) pollEventsLocked(ctx context.Context) error {
 		if batch.NextEventID != "" {
 			a.eventCursor = batch.NextEventID
 		}
-		if !batch.More || batch.NextEventID == "" || batch.NextEventID == prevCursor {
-			break
+		if !batch.More {
+			return nil
 		}
+		if batch.NextEventID == "" || batch.NextEventID == prevCursor {
+			if requireComplete {
+				return ErrEventsIncomplete
+			}
+			return nil
+		}
+	}
+	if requireComplete {
+		return ErrEventsIncomplete
 	}
 	return nil
 }
@@ -514,8 +570,9 @@ func (a *ActiveAccount) refreshAllLoadedFoldersLocked(ctx context.Context) error
 	}
 	a.mu.Unlock()
 
+	a.bodyCache.Clear()
 	for _, f := range loaded {
-		if err := a.reloadFolderLocked(ctx, f.LabelID, true); err != nil {
+		if err := a.reloadFolderLocked(ctx, f.LabelID, true, true); err != nil {
 			return err
 		}
 	}
@@ -546,12 +603,12 @@ func (a *ActiveAccount) ReloadFolder(ctx context.Context, labelID string) error 
 func (a *ActiveAccount) reloadFolder(ctx context.Context, labelID string, force bool) error {
 	a.eventMu.Lock()
 	defer a.eventMu.Unlock()
-	return a.reloadFolderLocked(ctx, labelID, force)
+	return a.reloadFolderLocked(ctx, labelID, force, false)
 }
 
 // reloadFolderLocked requires caller to hold a.eventMu so eventCursor cannot outrun
 // cold folder publication.
-func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, force bool) error {
+func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, force, fromRefresh bool) error {
 	if err := a.acc.DegradedErr(); err != nil {
 		return err
 	}
@@ -702,33 +759,39 @@ func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, 
 		msgIDs[i] = m.ID
 	}
 
-	// Persist UID assignments AND prune any offline-deleted stale UIDs BEFORE publishing.
-	uids, validity, err := a.uids.ReconcileAssign(labelID, msgIDs)
-	if err != nil {
-		return fmt.Errorf("persist uids for %s: %w", labelID, err)
-	}
-
-	nextList := make([]FolderMsg, len(sorted))
-	for i, m := range sorted {
-		nextList[i] = FolderMsg{
-			UID:  imap.UID(uids[i]),
-			Meta: cloneMeta(m),
-		}
-	}
-	slices.SortFunc(nextList, func(x, y FolderMsg) int {
-		if x.UID < y.UID {
-			return -1
-		}
-		if x.UID > y.UID {
-			return 1
-		}
-		return 0
-	})
-
 	// Commit under folder.mu while still holding eventMu so no poll can slip between
 	// reconciledTo and publication.
 	fs.mu.Lock()
 	if !fs.loaded {
+		presentSet := make(map[string]bool, len(msgIDs))
+		var draftCandidates []string
+		for _, m := range sorted {
+			presentSet[m.ID] = true
+			if labelID == LabelDrafts || m.Draft {
+				draftCandidates = append(draftCandidates, m.ID)
+			}
+		}
+		// Reissue persisted draft UIDs loaded from disk on cold load so offline draft
+		// edits cannot reuse an older UID, while keeping non-draft UIDs stable.
+		unverifiedDrafts := a.uids.LoadedFromDiskIDs(labelID, draftCandidates)
+		uids, validity, err := a.uids.ApplyFolderChanges(labelID, unverifiedDrafts, msgIDs, 0, presentSet)
+		if err != nil {
+			fs.mu.Unlock()
+			return fmt.Errorf("persist uids for %s: %w", labelID, err)
+		}
+		for _, id := range unverifiedDrafts {
+			a.bodyCache.Delete(id)
+		}
+		nextList := make([]FolderMsg, len(sorted))
+		for i, m := range sorted {
+			nextList[i] = FolderMsg{
+				UID:  imap.UID(uids[i]),
+				Meta: cloneMeta(m),
+			}
+		}
+		slices.SortFunc(nextList, func(x, y FolderMsg) int {
+			return cmp.Compare(x.UID, y.UID)
+		})
 		fs.validity = validity
 		fs.msgs = nextList
 		fs.uidSorted = true
@@ -742,48 +805,86 @@ func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, 
 		return nil
 	}
 
-	deletedSet := make(map[string]bool)
+	presentMeta := make(map[string]MessageMeta, len(sorted))
+	presentSet := make(map[string]bool, len(sorted))
+	for _, m := range sorted {
+		presentMeta[m.ID] = m
+		presentSet[m.ID] = true
+	}
+
+	var maxSurvivingUID imap.UID
+	var forgetIDs []string
+	reissueSet := make(map[string]bool)
+	existingSet := make(map[string]bool, len(fs.msgs))
 	for _, m := range fs.msgs {
-		if m.Deleted {
-			deletedSet[m.Meta.ID] = true
+		existingSet[m.Meta.ID] = true
+		newMeta, ok := presentMeta[m.Meta.ID]
+		if !ok {
+			forgetIDs = append(forgetIDs, m.Meta.ID)
+			continue
+		}
+		isDraft := labelID == LabelDrafts || m.Meta.Draft || newMeta.Draft
+		if isDraft && (fromRefresh || draftContentChanged(m.Meta, newMeta)) {
+			reissueSet[m.Meta.ID] = true
+			forgetIDs = append(forgetIDs, m.Meta.ID)
+			continue
+		}
+		if m.UID > maxSurvivingUID {
+			maxSurvivingUID = m.UID
 		}
 	}
-	for i := range nextList {
-		nextList[i].Deleted = deletedSet[nextList[i].Meta.ID]
+
+	var assignIDs []string
+	var assignMetas []MessageMeta
+	for _, m := range sorted {
+		if !existingSet[m.ID] || reissueSet[m.ID] {
+			assignIDs = append(assignIDs, m.ID)
+			assignMetas = append(assignMetas, m)
+		}
 	}
 
-	present := make(map[string]bool, len(nextList))
-	for _, m := range nextList {
-		present[m.Meta.ID] = true
+	assignedUIDs, validity, err := a.uids.ApplyFolderChanges(labelID, forgetIDs, assignIDs, uint32(maxSurvivingUID), presentSet)
+	if err != nil {
+		fs.mu.Unlock()
+		return fmt.Errorf("persist uids for %s: %w", labelID, err)
 	}
 
-	// Expunge highest seqNum first so lower seqNums remain valid.
+	for _, id := range forgetIDs {
+		a.bodyCache.Delete(id)
+	}
+
+	// Expunge removed and reissued entries highest seqNum first so lower seqNums remain valid.
 	for i := len(fs.msgs) - 1; i >= 0; i-- {
-		if !present[fs.msgs[i].Meta.ID] {
+		id := fs.msgs[i].Meta.ID
+		if !presentSet[id] || reissueSet[id] {
 			seqNum := uint32(i + 1)
 			fs.msgs = append(fs.msgs[:i], fs.msgs[i+1:]...)
 			fs.view.QueueExpunge(seqNum)
 		}
 	}
 
-	byExisting := make(map[string]int, len(fs.msgs))
-	for i, m := range fs.msgs {
-		byExisting[m.Meta.ID] = i
-	}
-	var additions []FolderMsg
-	for _, nm := range nextList {
-		if idx, ok := byExisting[nm.Meta.ID]; ok {
-			oldFlags := fs.msgs[idx].Meta.Flags(fs.msgs[idx].Deleted)
-			fs.msgs[idx].Meta = cloneMeta(nm.Meta)
-			newFlags := fs.msgs[idx].Meta.Flags(fs.msgs[idx].Deleted)
+	for i := range fs.msgs {
+		id := fs.msgs[i].Meta.ID
+		if nm, ok := presentMeta[id]; ok {
+			oldFlags := fs.msgs[i].Meta.Flags(fs.msgs[i].Deleted)
+			fs.msgs[i].Meta = cloneMeta(nm)
+			newFlags := fs.msgs[i].Meta.Flags(fs.msgs[i].Deleted)
 			if !slices.Equal(oldFlags, newFlags) {
-				fs.view.QueueMessageFlags(uint32(idx+1), fs.msgs[idx].UID, newFlags, nil)
+				fs.view.QueueMessageFlags(uint32(i+1), fs.msgs[i].UID, newFlags, nil)
 			}
-		} else {
-			additions = append(additions, nm)
 		}
 	}
 
+	additions := make([]FolderMsg, len(assignMetas))
+	for i, m := range assignMetas {
+		additions[i] = FolderMsg{
+			UID:  imap.UID(assignedUIDs[i]),
+			Meta: cloneMeta(m),
+		}
+	}
+	slices.SortFunc(additions, func(x, y FolderMsg) int {
+		return cmp.Compare(x.UID, y.UID)
+	})
 	for _, add := range additions {
 		fs.appendLocked(add)
 	}
@@ -793,13 +894,76 @@ func (a *ActiveAccount) reloadFolderLocked(ctx context.Context, labelID string, 
 	return nil
 }
 
+func draftContentChanged(oldMeta, newMeta MessageMeta) bool {
+	return !oldMeta.Time.Equal(newMeta.Time) ||
+		oldMeta.Size != newMeta.Size ||
+		oldMeta.Subject != newMeta.Subject ||
+		oldMeta.NumAttachments != newMeta.NumAttachments
+}
+
+// ResolveOrReserveDestUIDs serializes folder-loaded checks with UID reservation under
+// folder.loadMu so a concurrent SELECT cannot interleave with APPENDUID/COPYUID.
+func (a *ActiveAccount) ResolveOrReserveDestUIDs(labelID string, ids []string) ([]uint32, uint32, bool, error) {
+	if len(ids) == 0 {
+		return nil, 0, false, nil
+	}
+	fs := a.FolderState(labelID)
+	fs.loadMu.Lock()
+	defer fs.loadMu.Unlock()
+
+	fs.mu.Lock()
+	loaded := fs.loaded
+	fs.mu.Unlock()
+
+	if loaded {
+		val, err := a.uids.UIDValidity(labelID)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		out := make([]uint32, len(ids))
+		for i, id := range ids {
+			u, ok := a.uids.Lookup(labelID, id)
+			if !ok {
+				return nil, 0, false, nil
+			}
+			out[i] = u
+		}
+		return out, val, true, nil
+	}
+
+	uids, val, err := a.uids.AssignBatch(labelID, ids)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return uids, val, true, nil
+}
+
+func (a *ActiveAccount) IsFolderLoaded(labelID string) bool {
+	a.mu.Lock()
+	fs, ok := a.folders[labelID]
+	a.mu.Unlock()
+	if !ok {
+		return false
+	}
+	fs.mu.Lock()
+	loaded := fs.loaded
+	fs.mu.Unlock()
+	return loaded
+}
+
 func (a *ActiveAccount) ApplyEvents(events []MessageEvent, source *SessionView) error {
 	if len(events) == 0 {
 		return nil
 	}
+	var invalidateIDs []string
+	seenInv := make(map[string]bool)
 	for _, ev := range events {
-		if ev.Action == EventDelete {
+		if ev.Action == EventDelete || (ev.Action == EventUpdate && ev.ContentChanged) {
 			a.bodyCache.Delete(ev.ID)
+			if !seenInv[ev.ID] {
+				seenInv[ev.ID] = true
+				invalidateIDs = append(invalidateIDs, ev.ID)
+			}
 		}
 	}
 
@@ -809,6 +973,24 @@ func (a *ActiveAccount) ApplyEvents(events []MessageEvent, source *SessionView) 
 		folders = append(folders, f)
 	}
 	a.mu.Unlock()
+
+	loadedLabels := make(map[string]bool, len(folders))
+	for _, fs := range folders {
+		fs.mu.Lock()
+		isLoaded := fs.loaded && fs.view != nil
+		fs.mu.Unlock()
+		if isLoaded {
+			loadedLabels[fs.LabelID] = true
+		}
+	}
+
+	// Invalidate persisted UIDs in unloaded folders before advancing the event cursor
+	// so cold-loading those folders later never reuses a pre-edit UID.
+	if len(invalidateIDs) > 0 {
+		if err := a.uids.ForgetAcrossUnloaded(loadedLabels, invalidateIDs...); err != nil {
+			return err
+		}
+	}
 
 	for _, fs := range folders {
 		if err := a.applyEventsToFolder(fs, events, source); err != nil {
@@ -833,19 +1015,21 @@ func (a *ActiveAccount) applyEventsToFolder(fs *FolderState, events []MessageEve
 		actUpsert
 	)
 	type effect struct {
-		kind actionKind
-		meta MessageMeta
+		kind    actionKind
+		meta    MessageMeta
+		reissue bool
 	}
 	effects := make(map[string]effect)
 	order := make([]string, 0, len(events))
 	for _, ev := range events {
-		if _, seen := effects[ev.ID]; !seen {
+		prev, seen := effects[ev.ID]
+		if !seen {
 			order = append(order, ev.ID)
 		}
 		switch ev.Action {
 		case EventDelete:
 			effects[ev.ID] = effect{kind: actRemove}
-		case EventCreate, EventUpdate:
+		case EventCreate:
 			if ev.Meta == nil {
 				continue
 			}
@@ -854,47 +1038,68 @@ func (a *ActiveAccount) applyEventsToFolder(fs *FolderState, events []MessageEve
 			} else {
 				effects[ev.ID] = effect{kind: actRemove}
 			}
+		case EventUpdate:
+			if ev.Meta == nil {
+				continue
+			}
+			if ev.Meta.HasLabel(fs.LabelID) {
+				effects[ev.ID] = effect{
+					kind:    actUpsert,
+					meta:    cloneMeta(*ev.Meta),
+					reissue: prev.reissue || ev.ContentChanged,
+				}
+			} else {
+				effects[ev.ID] = effect{kind: actRemove}
+			}
 		}
 	}
 
 	var toForget []string
-	for i := len(fs.msgs) - 1; i >= 0; i-- {
-		if eff, ok := effects[fs.msgs[i].Meta.ID]; ok && eff.kind == actRemove {
-			toForget = append(toForget, fs.msgs[i].Meta.ID)
-		}
-	}
-
+	var maxSurvivingUID imap.UID
 	existingSet := make(map[string]bool, len(fs.msgs))
 	for _, m := range fs.msgs {
 		existingSet[m.Meta.ID] = true
+		eff, ok := effects[m.Meta.ID]
+		if ok && (eff.kind == actRemove || (eff.kind == actUpsert && eff.reissue)) {
+			toForget = append(toForget, m.Meta.ID)
+			continue
+		}
+		if m.UID > maxSurvivingUID {
+			maxSurvivingUID = m.UID
+		}
 	}
+
 	var newIDs []string
 	var newMetas []MessageMeta
 	for _, id := range order {
 		eff := effects[id]
-		if eff.kind == actUpsert && !existingSet[id] {
+		if eff.kind == actUpsert && (!existingSet[id] || eff.reissue) {
 			newIDs = append(newIDs, id)
 			newMetas = append(newMetas, eff.meta)
 		}
 	}
 
-	if len(toForget) > 0 {
-		if err := a.uids.Forget(fs.LabelID, toForget...); err != nil {
-			return err
-		}
-	}
-	var newUIDs []uint32
-	if len(newIDs) > 0 {
-		var err error
-		newUIDs, _, err = a.uids.AssignBatch(fs.LabelID, newIDs)
+	var pending []FolderMsg
+	if len(toForget) > 0 || len(newIDs) > 0 {
+		newUIDs, _, err := a.uids.ApplyFolderChanges(fs.LabelID, toForget, newIDs, uint32(maxSurvivingUID), nil)
 		if err != nil {
 			return err
+		}
+		if len(newMetas) > 0 {
+			pending = make([]FolderMsg, len(newMetas))
+			for i, meta := range newMetas {
+				pending[i] = FolderMsg{
+					UID:  imap.UID(newUIDs[i]),
+					Meta: cloneMeta(meta),
+				}
+			}
 		}
 	}
 
 	// Expunge highest seqNum first so lower seqNums remain valid.
 	for i := len(fs.msgs) - 1; i >= 0; i-- {
-		if eff, ok := effects[fs.msgs[i].Meta.ID]; ok && eff.kind == actRemove {
+		eff, ok := effects[fs.msgs[i].Meta.ID]
+		if ok && (eff.kind == actRemove || (eff.kind == actUpsert && eff.reissue)) {
 			seqNum := uint32(i + 1)
 			fs.msgs = append(fs.msgs[:i], fs.msgs[i+1:]...)
 			fs.view.QueueExpunge(seqNum)
@@ -914,13 +1119,6 @@ func (a *ActiveAccount) applyEventsToFolder(fs *FolderState, events []MessageEve
 		}
 	}
 
-	pending := make([]FolderMsg, len(newMetas))
-	for i, meta := range newMetas {
-		pending[i] = FolderMsg{
-			UID:  imap.UID(newUIDs[i]),
-			Meta: cloneMeta(meta),
-		}
-	}
 	slices.SortFunc(pending, func(x, y FolderMsg) int {
 		return cmp.Compare(x.UID, y.UID)
 	})

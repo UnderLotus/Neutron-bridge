@@ -148,3 +148,64 @@ func TestFailedPersistDoesNotCommitInMemory(t *testing.T) {
 		t.Fatalf("reopened Lookup(m2) = (%d, %v), want (2, true)", u, ok)
 	}
 }
+
+func TestApplyFolderChangesAtomicCommitOnDiskFailure(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AssignBatch("8", []string{"m1", "m2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace mapPath with a directory so atomic rename fails cross-platform (including Windows).
+	mapPath := filepath.Join(dir, "uidmap-alice.json")
+	savedBytes, err := os.ReadFile(mapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(mapPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(mapPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := s.ApplyFolderChanges("8", []string{"m1"}, []string{"m1", "m3"}, 2, nil); err == nil {
+		t.Fatal("expected ApplyFolderChanges to fail when mapPath is a directory")
+	}
+	if u, ok := s.Lookup("8", "m1"); !ok || u != 1 {
+		t.Fatalf("in-memory m1 after failed atomic commit = (%d, %v), want (1, true)", u, ok)
+	}
+	if _, ok := s.Lookup("8", "m3"); ok {
+		t.Fatal("in-memory m3 should not exist after failed commit")
+	}
+
+	if err := os.Remove(mapPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mapPath, savedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uids, _, err := s.ApplyFolderChanges("8", []string{"m1"}, []string{"m1", "m3"}, 2, nil)
+	if err != nil {
+		t.Fatalf("ApplyFolderChanges after recovery: %v", err)
+	}
+	if len(uids) != 2 || uids[0] != 3 || uids[1] != 4 {
+		t.Fatalf("assigned UIDs = %v, want [3 4]", uids)
+	}
+	reopened, err := Open(dir, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1, _ := reopened.Lookup("8", "m1"); u1 != 3 {
+		t.Fatalf("reopened m1 = %d, want 3", u1)
+	}
+	if u2, _ := reopened.Lookup("8", "m2"); u2 != 2 {
+		t.Fatalf("reopened m2 = %d, want 2", u2)
+	}
+	if u3, _ := reopened.Lookup("8", "m3"); u3 != 4 {
+		t.Fatalf("reopened m3 = %d, want 4", u3)
+	}
+}

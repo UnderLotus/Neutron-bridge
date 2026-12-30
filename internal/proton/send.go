@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ProtonMail/gluon/rfc822"
 	goproton "github.com/ProtonMail/go-proton-api"
@@ -96,6 +97,8 @@ func BuildSendDraftReq(
 	}
 	return sendReq, nil
 }
+
+var sendReconcileDelay = 2 * time.Second
 
 func (a *AccountAdapter) SendMessage(ctx context.Context, req bridge.SendRequest) (bridge.SendResult, error) {
 	addrs, err := a.Addresses(ctx)
@@ -226,7 +229,19 @@ func (a *AccountAdapter) SendMessage(ctx context.Context, req bridge.SendRequest
 			}
 			return bridge.SendResult{}, fmt.Errorf("%w: SendDraft rejected: %v", bridge.ErrInvalidMessage, err)
 		}
-		if reconciled, recErr := a.sess.client.GetMessage(opCtx, draft.ID); recErr == nil && reconciled.ID == draft.ID {
+		// Reconcile draft status with a brief delay before concluding, because Proton may
+		// still be committing an interrupted SendDraft; if still ambiguous, return
+		// ErrDeliveryUncertain rather than letting SMTP clients auto-retry into duplicates.
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				if err := sleepContext(opCtx, sendReconcileDelay); err != nil {
+					return bridge.SendResult{}, fmt.Errorf("%w: SendDraft outcome unconfirmed: %v", bridge.ErrDeliveryUncertain, err)
+				}
+			}
+			reconciled, recErr := a.sess.client.GetMessage(opCtx, draft.ID)
+			if recErr != nil || reconciled.ID != draft.ID {
+				return bridge.SendResult{}, fmt.Errorf("%w: SendDraft outcome unconfirmed: %v", bridge.ErrDeliveryUncertain, err)
+			}
 			isSent := reconciled.Flags&goproton.MessageFlagSent != 0 ||
 				slices.Contains(reconciled.LabelIDs, bridge.LabelSent) ||
 				slices.Contains(reconciled.LabelIDs, bridge.LabelAllSent)
@@ -243,12 +258,11 @@ func (a *AccountAdapter) SendMessage(ctx context.Context, req bridge.SendRequest
 					ContentHash:       parsed.ContentHash,
 				}, nil
 			}
-			if reconciled.IsDraft() {
-				return bridge.SendResult{}, fmt.Errorf("SendDraft did not commit (draft retained): %w", err)
+			if !reconciled.IsDraft() {
+				return bridge.SendResult{}, fmt.Errorf("%w: SendDraft reconciliation inconclusive for %s", bridge.ErrDeliveryUncertain, draft.ID)
 			}
-			return bridge.SendResult{}, fmt.Errorf("%w: SendDraft reconciliation inconclusive for %s", bridge.ErrDeliveryUncertain, draft.ID)
 		}
-		return bridge.SendResult{}, fmt.Errorf("%w: SendDraft outcome unconfirmed: %v", bridge.ErrDeliveryUncertain, err)
+		return bridge.SendResult{}, fmt.Errorf("%w: SendDraft status remained draft after interruption (%s)", bridge.ErrDeliveryUncertain, draft.ID)
 	}
 	// IMPORTANT: If SendDraft succeeded on Proton, NEVER report failure back to SMTP
 	// even if a mid-request token refresh failed to persist. Future operations remain

@@ -210,6 +210,126 @@ func ParseAndValidateOutgoing(req SendRequest, accountAddrs []Address) (*ParsedO
 	}, nil
 }
 
+// ParseDraftMIME parses a raw MIME message for IMAP APPEND into Drafts.
+// Unlike ParseAndValidateOutgoing, drafts may omit recipients or subject, but
+// supplied invalid or unrepresentable addressing headers are rejected rather than dropped.
+func ParseDraftMIME(raw []byte, accountAddrs []Address) (*ParsedOutgoing, error) {
+	if len(accountAddrs) == 0 {
+		return nil, invalidMsg("account has no addresses")
+	}
+
+	entity, err := gomessage.Read(bytes.NewReader(raw))
+	if err != nil && !gomessage.IsUnknownCharset(err) {
+		return nil, invalidMsg("parse draft MIME message: %v", err)
+	}
+	hdr := gomail.Header{Header: entity.Header}
+
+	matchedAddr := accountAddrs[0]
+	for _, a := range accountAddrs {
+		if a.Active && a.CanSend {
+			matchedAddr = a
+			break
+		}
+	}
+	fromAddr := &mail.Address{Name: matchedAddr.DisplayName, Address: matchedAddr.Email}
+	if strings.TrimSpace(hdr.Get("From")) != "" {
+		fromList, err := hdr.AddressList("From")
+		if err != nil {
+			return nil, invalidMsg("invalid From header: %v", err)
+		}
+		if len(fromList) > 1 {
+			return nil, invalidMsg("From header must contain at most one address")
+		}
+		if len(fromList) == 1 {
+			normFrom := normalizeAddressDomainOnly(fromList[0].Address)
+			found := false
+			for _, a := range accountAddrs {
+				if a.Active && strings.EqualFold(normalizeAddressDomainOnly(a.Email), normFrom) {
+					matchedAddr = a
+					fromAddr = &mail.Address{Name: fromList[0].Name, Address: a.Email}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, invalidMsg("draft From header %q is not an active address on this account", fromList[0].Address)
+			}
+		}
+	}
+
+	if strings.TrimSpace(hdr.Get("Reply-To")) != "" {
+		replyTos, err := hdr.AddressList("Reply-To")
+		if err != nil {
+			return nil, invalidMsg("invalid Reply-To header: %v", err)
+		}
+		for _, rt := range replyTos {
+			if !strings.EqualFold(normalizeAddressDomainOnly(rt.Address), normalizeAddressDomainOnly(matchedAddr.Email)) {
+				return nil, invalidMsg("distinct Reply-To %q is not supported by Proton Draft API", rt.Address)
+			}
+		}
+	}
+
+	parseOptAddrs := func(field string) ([]*mail.Address, error) {
+		if strings.TrimSpace(hdr.Get(field)) == "" {
+			return nil, nil
+		}
+		list, err := hdr.AddressList(field)
+		if err != nil {
+			return nil, invalidMsg("invalid %s header: %v", field, err)
+		}
+		out := make([]*mail.Address, 0, len(list))
+		for _, a := range list {
+			norm := normalizeAddressDomainOnly(a.Address)
+			if norm == "" {
+				return nil, invalidMsg("invalid %s address %q", field, a.Address)
+			}
+			out = append(out, &mail.Address{Name: a.Name, Address: norm})
+		}
+		return out, nil
+	}
+
+	outTo, err := parseOptAddrs("To")
+	if err != nil {
+		return nil, err
+	}
+	outCC, err := parseOptAddrs("Cc")
+	if err != nil {
+		return nil, err
+	}
+	outBCC, err := parseOptAddrs("Bcc")
+	if err != nil {
+		return nil, err
+	}
+	subject, _ := hdr.Subject()
+	msgID := strings.TrimSpace(hdr.Get("Message-Id"))
+	inReplyTo := strings.TrimSpace(hdr.Get("In-Reply-To"))
+
+	acc := &mimeWalkState{}
+	if err := acc.walkEntity(entity, false, 0); err != nil {
+		return nil, err
+	}
+	bodyMIME := acc.bodyMIME
+	if bodyMIME == "" {
+		bodyMIME = "text/plain"
+	}
+	slices.Sort(acc.attDigests)
+	return &ParsedOutgoing{
+		SenderAddr:        matchedAddr,
+		From:              fromAddr,
+		ToList:            outTo,
+		CCList:            outCC,
+		BCCList:           outBCC,
+		Subject:           subject,
+		MessageID:         msgID,
+		InReplyTo:         inReplyTo,
+		Body:              acc.body,
+		BodyMIMEType:      bodyMIME,
+		Attachments:       acc.atts,
+		AttachmentDigests: acc.attDigests,
+		ContentHash:       SentContentHash(raw),
+	}, nil
+}
+
 const maxMIMEDepth = 32
 
 type mimeWalkState struct {

@@ -10,12 +10,13 @@ services:
     # distroless nonroot (65532:65532), uncomment and match your host folder UID:GID:
     # user: "1000:1000"
     ports:
-      # Implicit TLS ports (IMAPS / SMTPS). Prefix with 127.0.0.1: for local-only host access.
-      - "${NEUTRON_IMAPS_PORT:-1993}:${NEUTRON_IMAPS_PORT:-1993}"
-      - "${NEUTRON_SMTPS_PORT:-1465}:${NEUTRON_SMTPS_PORT:-1465}"
+      # Implicit TLS ports (IMAPS / SMTPS). Set NEUTRON_HOST_BIND in .env to a Tailscale/LAN IP
+      # (or 127.0.0.1) to restrict which host interface publishes the ports.
+      - "${NEUTRON_HOST_BIND:-0.0.0.0}:${NEUTRON_IMAPS_PORT:-1993}:${NEUTRON_IMAPS_PORT:-1993}"
+      - "${NEUTRON_HOST_BIND:-0.0.0.0}:${NEUTRON_SMTPS_PORT:-1465}:${NEUTRON_SMTPS_PORT:-1465}"
     environment:
       NEUTRON_CONFIG_DIR: /data
-      NEUTRON_BIND: "${NEUTRON_BIND:-0.0.0.0}"
+      NEUTRON_BIND: "0.0.0.0"
       NEUTRON_IMAPS_PORT: "${NEUTRON_IMAPS_PORT:-1993}"
       NEUTRON_SMTPS_PORT: "${NEUTRON_SMTPS_PORT:-1465}"
       NEUTRON_TLS: "${NEUTRON_TLS:-true}"

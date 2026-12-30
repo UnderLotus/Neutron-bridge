@@ -540,7 +540,7 @@ func TestManyPartialsRunningCapUnknownSizeAndTransientRFC822Error(t *testing.T) 
 	}
 }
 
-func TestOutOfOrderUIDPublicationDoesNotMissUIDFetch(t *testing.T) {
+func TestPreReservedUIDReissuedMonotonicallyOnLateArrival(t *testing.T) {
 	b := bridge.NewMemoryBackend()
 	acc := bridge.NewMemoryAccount("user@example.org", "pw")
 	b.AddAccount(acc)
@@ -558,7 +558,9 @@ func TestOutOfOrderUIDPublicationDoesNotMissUIDFetch(t *testing.T) {
 		t.Fatalf("Select empty INBOX: %v", err)
 	}
 
-	// Simulate APPEND pre-reserving UID 1 for msg-A before event publication, then B arriving before A.
+	// Simulate stale pre-reserved UID 1 for msg-A, then msg-B arriving first (UID 2)
+	// followed by msg-A: msg-A must receive a strictly higher UID (3) so RFC 3501
+	// monotonic UID ordering is preserved without reordering seq 1.
 	active, err := hub.Login(t.Context(), "user@example.org", "pw")
 	if err != nil {
 		t.Fatalf("hub.Login: %v", err)
@@ -577,24 +579,21 @@ func TestOutOfOrderUIDPublicationDoesNotMissUIDFetch(t *testing.T) {
 	if err := active.ApplyEvents([]bridge.MessageEvent{{ID: "msg-A", Action: bridge.EventCreate, Meta: &metaA}}, nil); err != nil {
 		t.Fatalf("ApplyEvents(A): %v", err)
 	}
-	// Trigger NOOP so the client session learns about both arrivals ([seq1=UID2, seq2=UID1]).
 	if err := c.Noop().Wait(); err != nil {
 		t.Fatalf("NOOP: %v", err)
 	}
 
-	var u1 imap.UIDSet
-	u1.AddNum(1)
-	res, err := c.Fetch(u1, &imap.FetchOptions{UID: true}).Collect()
-	if err != nil {
-		t.Fatalf("UID FETCH 1: %v", err)
-	}
-	if len(res) != 1 || res[0].UID != 1 || res[0].SeqNum != 2 {
-		t.Fatalf("UID FETCH 1 = %+v, want 1 match with UID=1 SeqNum=2", res)
-	}
-
-	// Mark both messages \Deleted and issue UID EXPUNGE *: must expunge max UID (UID 2, seq 1), not last row (UID 1).
 	var allSeq imap.SeqSet
 	allSeq.AddRange(1, 2)
+	res, err := c.Fetch(allSeq, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil {
+		t.Fatalf("FETCH 1:2: %v", err)
+	}
+	if len(res) != 2 || res[0].UID != 2 || res[1].UID != 3 {
+		t.Fatalf("FETCH 1:2 UIDs = %+v, want strictly monotonic [UID 2, UID 3]", res)
+	}
+
+	// Mark both messages \Deleted and issue UID EXPUNGE *: must expunge max UID (UID 3, seq 2).
 	if err := c.Store(allSeq, &imap.StoreFlags{
 		Op:     imap.StoreFlagsAdd,
 		Silent: true,
@@ -613,8 +612,8 @@ func TestOutOfOrderUIDPublicationDoesNotMissUIDFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch after UID EXPUNGE *: %v", err)
 	}
-	if len(rem) != 1 || rem[0].UID != 1 {
-		t.Fatalf("remaining after UID EXPUNGE * = %+v, want only UID 1 surviving", rem)
+	if len(rem) != 1 || rem[0].UID != 2 {
+		t.Fatalf("remaining after UID EXPUNGE * = %+v, want only UID 2 surviving", rem)
 	}
 }
 

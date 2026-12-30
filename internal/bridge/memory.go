@@ -124,6 +124,9 @@ type MemoryAccount struct {
 	failPageMu sync.Mutex
 	failPage   map[int]error
 	onPage     func(labelID string, page int)
+	onGetMeta  func(ids []string)
+	onSetRead  func(ids []string)
+	forceMore  atomic.Bool
 	closed     atomic.Bool
 }
 
@@ -164,6 +167,22 @@ func (a *MemoryAccount) SetOnPage(fn func(labelID string, page int)) {
 	a.failPageMu.Lock()
 	a.onPage = fn
 	a.failPageMu.Unlock()
+}
+
+func (a *MemoryAccount) SetOnGetMessagesMetadata(fn func(ids []string)) {
+	a.failPageMu.Lock()
+	a.onGetMeta = fn
+	a.failPageMu.Unlock()
+}
+
+func (a *MemoryAccount) SetOnSetRead(fn func(ids []string)) {
+	a.failPageMu.Lock()
+	a.onSetRead = fn
+	a.failPageMu.Unlock()
+}
+
+func (a *MemoryAccount) SetForceEventMore(more bool) {
+	a.forceMore.Store(more)
 }
 
 func (a *MemoryAccount) FetchCount(msgID string) int {
@@ -243,6 +262,38 @@ func (a *MemoryAccount) DeleteExternal(id string) {
 	}
 }
 
+func (a *MemoryAccount) SetLabelsExternal(id string, labels []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if m, ok := a.messages[id]; ok {
+		m.meta.LabelIDs = slices.Clone(labels)
+		m.meta.Draft = slices.Contains(labels, LabelDrafts)
+		cp := cloneMeta(m.meta)
+		a.events = append(a.events, MessageEvent{ID: id, Action: EventUpdate, Meta: &cp})
+	}
+}
+
+func (a *MemoryAccount) UpdateExternalContent(id, newRaw string, ts time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if m, ok := a.messages[id]; ok {
+		meta := parseMetaFromRaw(id, m.meta.AddressID, m.meta.LabelIDs, m.meta.Unread, ts, []byte(newRaw))
+		meta.Draft = m.meta.Draft
+		m.meta = meta
+		m.raw = []byte(newRaw)
+		m.lazy = nil
+		cp := cloneMeta(meta)
+		a.events = append(a.events, MessageEvent{ID: id, Action: EventUpdate, Meta: &cp, ContentChanged: true})
+	}
+}
+
+func (a *MemoryAccount) HasMessage(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.messages[id]
+	return ok
+}
+
 func (a *MemoryAccount) Username() string  { return a.username }
 func (a *MemoryAccount) AccountID() string { return a.accountID }
 func (a *MemoryAccount) VerifyPassword(pw string) bool {
@@ -311,6 +362,24 @@ func (a *MemoryAccount) ListMetadataPage(_ context.Context, labelID string, page
 	return total, matching[start:end], nil
 }
 
+func (a *MemoryAccount) GetMessagesMetadata(_ context.Context, msgIDs []string) ([]MessageMeta, error) {
+	a.failPageMu.Lock()
+	onGet := a.onGetMeta
+	a.failPageMu.Unlock()
+	if onGet != nil {
+		onGet(msgIDs)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]MessageMeta, 0, len(msgIDs))
+	for _, id := range msgIDs {
+		if m, ok := a.messages[id]; ok {
+			out = append(out, cloneMeta(m.meta))
+		}
+	}
+	return out, nil
+}
+
 func (a *MemoryAccount) FetchMessage(_ context.Context, msgID string) (*MessageContent, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -351,6 +420,12 @@ func (a *MemoryAccount) FetchAttachment(_ context.Context, msgID, _ string, att 
 }
 
 func (a *MemoryAccount) SetRead(_ context.Context, msgIDs []string, read bool) error {
+	a.failPageMu.Lock()
+	onSet := a.onSetRead
+	a.failPageMu.Unlock()
+	if onSet != nil {
+		onSet(msgIDs)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, id := range msgIDs {
@@ -464,6 +539,7 @@ func (a *MemoryAccount) EventsSince(_ context.Context, eventID string) (EventBat
 	}
 	return EventBatch{
 		NextEventID: strconv.Itoa(len(a.events)),
+		More:        a.forceMore.Load(),
 		Messages:    out,
 	}, nil
 }

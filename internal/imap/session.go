@@ -39,6 +39,11 @@ var (
 		Code: imap.ResponseCodeCannot,
 		Text: "Source and destination mailboxes are identical",
 	}
+	errAllMailOp = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeCannot,
+		Text: "All Mail is a virtual view and cannot be modified directly",
+	}
 )
 
 var (
@@ -255,7 +260,11 @@ func (s *session) Select(mailbox string, options *imap.SelectOptions) (*imap.Sel
 	allFlags := []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted, imap.FlagDraft}
 	var permFlags []imap.Flag
 	if !readOnly {
-		permFlags = []imap.Flag{imap.FlagSeen, imap.FlagFlagged, imap.FlagDeleted}
+		if bridge.IsVirtualAllMailLabel(f.LabelID) {
+			permFlags = []imap.Flag{imap.FlagSeen, imap.FlagFlagged}
+		} else {
+			permFlags = []imap.Flag{imap.FlagSeen, imap.FlagFlagged, imap.FlagDeleted}
+		}
 	}
 
 	var data *imap.SelectData
@@ -519,6 +528,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 
 	ctx := context.Background()
 	var markReadIDs []string
+	var markReadByUID map[imap.UID]string
 
 	for _, rm := range matched {
 		var pf *prefetchedMessage
@@ -533,6 +543,10 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 		flags := rm.meta.Flags(rm.deleted)
 		if allowImplicitSeen && rm.meta.Unread {
 			markReadIDs = append(markReadIDs, rm.meta.ID)
+			if markReadByUID == nil {
+				markReadByUID = make(map[imap.UID]string)
+			}
+			markReadByUID[rm.uid] = rm.meta.ID
 			if !slices.Contains(flags, imap.FlagSeen) {
 				flags = append(flags, imap.FlagSeen)
 			}
@@ -589,22 +603,19 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 		if err := s.account.Account().SetRead(ctx, markReadIDs, true); err != nil {
 			return err
 		}
-		s.updateSeenLocally(markReadIDs, true)
+		s.updateSeenLocally(markReadByUID, true)
 	}
 	return nil
 }
 
-func (s *session) updateSeenLocally(ids []string, seen bool) {
-	idSet := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		idSet[id] = true
-	}
+func (s *session) updateSeenLocally(byUID map[imap.UID]string, seen bool) {
 	_ = s.selected.WithLockMut(func(_ uint32, msgs *[]bridge.FolderMsg, view *bridge.MailboxView) error {
 		for i := range *msgs {
-			if idSet[(*msgs)[i].Meta.ID] {
-				(*msgs)[i].Meta.Unread = !seen
+			m := &(*msgs)[i]
+			if wantID, ok := byUID[m.UID]; ok && wantID == m.Meta.ID {
+				m.Meta.Unread = !seen
 				if view != nil {
-					view.QueueMessageFlags(uint32(i+1), (*msgs)[i].UID, (*msgs)[i].Meta.Flags((*msgs)[i].Deleted), s.view)
+					view.QueueMessageFlags(uint32(i+1), m.UID, m.Meta.Flags(m.Deleted), s.view)
 				}
 			}
 		}
@@ -665,11 +676,15 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 		}
 	}
 
+	if setDel && wantDel && bridge.IsVirtualAllMailLabel(s.folder.LabelID) {
+		return errAllMailOp
+	}
+
 	ids := make([]string, len(matched))
-	idSet := make(map[string]bool, len(matched))
+	targetByUID := make(map[imap.UID]string, len(matched))
 	for i, rm := range matched {
 		ids[i] = rm.meta.ID
-		idSet[rm.meta.ID] = true
+		targetByUID[rm.uid] = rm.meta.ID
 	}
 
 	ctx := context.Background()
@@ -690,12 +705,13 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 		}
 	}
 
-	// Copy LabelIDs before modifying because MessageMeta slices are shared across folders.
-	updatedFlags := make(map[string][]imap.Flag, len(matched))
+	// Apply local mutations only to exact (ID, UID) matches so a replacement draft
+	// published during backend flag I/O never inherits \Deleted or stale flags.
+	updatedFlags := make(map[imap.UID][]imap.Flag, len(matched))
 	_ = s.selected.WithLockMut(func(_ uint32, msgs *[]bridge.FolderMsg, view *bridge.MailboxView) error {
 		for i := range *msgs {
 			m := &(*msgs)[i]
-			if !idSet[m.Meta.ID] {
+			if wantID, ok := targetByUID[m.UID]; !ok || wantID != m.Meta.ID {
 				continue
 			}
 			if setSeen && !s.opts.NoSyncSeen {
@@ -721,7 +737,7 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 				m.Deleted = wantDel
 			}
 			fl := m.Meta.Flags(m.Deleted)
-			updatedFlags[m.Meta.ID] = fl
+			updatedFlags[m.UID] = fl
 			if view != nil {
 				view.QueueMessageFlags(uint32(i+1), m.UID, fl, s.view)
 			}
@@ -731,9 +747,13 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 
 	if !flags.Silent && w != nil {
 		for _, rm := range matched {
+			fl, ok := updatedFlags[rm.uid]
+			if !ok {
+				continue
+			}
 			mw := w.CreateMessage(rm.clientSeq)
 			mw.WriteUID(rm.uid)
-			mw.WriteFlags(updatedFlags[rm.meta.ID])
+			mw.WriteFlags(fl)
 			if err := mw.Close(); err != nil {
 				return err
 			}
@@ -756,6 +776,9 @@ func (s *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) 
 	}
 	if !ok {
 		return nil, errNoSuchMailbox
+	}
+	if bridge.IsVirtualAllMailLabel(destFolder.LabelID) {
+		return nil, errAllMailOp
 	}
 	// Proton exclusive folders cannot hold a duplicate copy (applying an exclusive
 	// label moves the message out of its current folder, even when copying from All Mail),
@@ -810,12 +833,13 @@ func (s *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) 
 	if err := s.account.PollEventsOnce(ctx); err != nil {
 		return nil, err
 	}
-	destUIDsRaw, destValidity, err := s.account.UIDs().AssignBatch(destFolder.LabelID, ids)
+	destUIDsRaw, destValidity, okUIDs, err := s.account.ResolveOrReserveDestUIDs(destFolder.LabelID, ids)
 	if err != nil {
 		return nil, err
 	}
-	if !strictlyIncreasing(destUIDsRaw) {
-		// Never emit a sorted COPYUID that lies about 1:1 source->dest correspondence.
+	if !okUIDs || !strictlyIncreasing(destUIDsRaw) {
+		// Omit optional COPYUID if destination events haven't arrived yet or UIDs
+		// are not strictly order-preserving (RFC 4315).
 		return nil, nil
 	}
 	var destUIDs imap.UIDSet
@@ -845,6 +869,9 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 	if !ok {
 		return errNoSuchMailbox
 	}
+	if bridge.IsVirtualAllMailLabel(s.folder.LabelID) || bridge.IsVirtualAllMailLabel(destFolder.LabelID) {
+		return errAllMailOp
+	}
 	if destFolder.LabelID == s.folder.LabelID {
 		return errSameMailboxMove
 	}
@@ -868,11 +895,13 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 	})
 
 	ids := make([]string, len(matched))
-	idSet := make(map[string]bool, len(matched))
+	moveByUID := make(map[imap.UID]string, len(matched))
+	forgetMatching := make(map[string]uint32, len(matched))
 	var srcUIDs imap.UIDSet
 	for i, rm := range matched {
 		ids[i] = rm.meta.ID
-		idSet[rm.meta.ID] = true
+		moveByUID[rm.uid] = rm.meta.ID
+		forgetMatching[rm.meta.ID] = uint32(rm.uid)
 		srcUIDs.AddNum(rm.uid)
 	}
 
@@ -887,12 +916,13 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 
 	// Persist UID forget before queueing expunges; go-imap/v2 delivers EXPUNGE once
 	// via post-command Poll(w, true), after COPYUID and before the tagged OK (RFC 6851).
-	if err := s.account.UIDs().Forget(s.folder.LabelID, ids...); err != nil {
+	if err := s.account.UIDs().ForgetMatching(s.folder.LabelID, forgetMatching); err != nil {
 		return err
 	}
 	_ = s.selected.WithLockMut(func(_ uint32, msgs *[]bridge.FolderMsg, view *bridge.MailboxView) error {
 		for i := len(*msgs) - 1; i >= 0; i-- {
-			if !idSet[(*msgs)[i].Meta.ID] {
+			m := (*msgs)[i]
+			if wantID, ok := moveByUID[m.UID]; !ok || wantID != m.Meta.ID {
 				continue
 			}
 			srvSeq := uint32(i + 1)
@@ -905,13 +935,13 @@ func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string
 	})
 
 	_ = s.account.PollEventsOnce(ctx)
-	destUIDsRaw, destValidity, err := s.account.UIDs().AssignBatch(destFolder.LabelID, ids)
+	destUIDsRaw, destValidity, okUIDs, err := s.account.ResolveOrReserveDestUIDs(destFolder.LabelID, ids)
 	if err != nil {
 		return err
 	}
-	// Only emit COPYUID when source->dest UID correspondence is strictly order-preserving
+	// Only emit COPYUID when all destination UIDs are known and strictly order-preserving
 	// (RFC 4315 / RFC 6851); UIDSet sorts ranges and would misrepresent reversed mappings.
-	if !strictlyIncreasing(destUIDsRaw) {
+	if !okUIDs || !strictlyIncreasing(destUIDsRaw) {
 		return nil
 	}
 	var destUIDs imap.UIDSet
@@ -946,69 +976,202 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 		return err
 	}
 
-	var toExpunge []resolvedMsg
-	s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
-		if len(msgs) == 0 {
-			return
-		}
-		maxUID := maxUIDLocked(msgs, s.selected.UIDsSortedLocked())
-		for i, m := range msgs {
-			if !m.Deleted {
-				continue
+	selectTargets := func() []resolvedMsg {
+		var matched []resolvedMsg
+		s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
+			if len(msgs) == 0 {
+				return
 			}
-			if uids != nil && !uidSetContains(*uids, m.UID, maxUID) {
-				continue
+			maxUID := maxUIDLocked(msgs, s.selected.UIDsSortedLocked())
+			for i, m := range msgs {
+				if !m.Deleted {
+					continue
+				}
+				if uids != nil && !uidSetContains(*uids, m.UID, maxUID) {
+					continue
+				}
+				srvSeq := uint32(i + 1)
+				cliSeq := s.view.EncodeSeqNum(srvSeq)
+				matched = append(matched, resolvedMsg{
+					clientSeq: cliSeq,
+					serverSeq: srvSeq,
+					uid:       m.UID,
+					meta:      m.Meta,
+					deleted:   true,
+				})
 			}
-			srvSeq := uint32(i + 1)
-			cliSeq := s.view.EncodeSeqNum(srvSeq)
-			toExpunge = append(toExpunge, resolvedMsg{
-				clientSeq: cliSeq,
-				serverSeq: srvSeq,
-				uid:       m.UID,
-				meta:      m.Meta,
-				deleted:   true,
-			})
-		}
-	})
+		})
+		return matched
+	}
+
+	toExpunge := selectTargets()
 	if len(toExpunge) == 0 {
+		return nil
+	}
+	if bridge.IsVirtualAllMailLabel(s.folder.LabelID) {
+		return errAllMailOp
+	}
+
+	ctx := context.Background()
+	if bridge.IsPermanentDeleteLabel(s.folder.LabelID) {
+		// Drain pending Proton events completely (failing closed if More remains)
+		// before selecting destructive targets so edited drafts and restored
+		// messages are excluded.
+		if err := s.account.PollEventsDrained(ctx); err != nil {
+			return err
+		}
+		initialUIDs := make(map[string]imap.UID, len(toExpunge))
+		for _, rm := range toExpunge {
+			initialUIDs[rm.meta.ID] = rm.uid
+		}
+		rechecked := selectTargets()
+		filtered := rechecked[:0]
+		for _, rm := range rechecked {
+			if origUID, ok := initialUIDs[rm.meta.ID]; ok && origUID == rm.uid {
+				filtered = append(filtered, rm)
+			}
+		}
+		toExpunge = filtered
+		if len(toExpunge) == 0 {
+			return nil
+		}
+
+		folders, err := s.account.Folders(ctx)
+		if err != nil {
+			return err
+		}
+		exclusiveLabels := make(map[string]bool, len(folders))
+		for _, f := range folders {
+			if f.Exclusive {
+				exclusiveLabels[f.LabelID] = true
+			}
+		}
+
+		const expungeChunkSize = 150
+		for start := 0; start < len(toExpunge); start += expungeChunkSize {
+			end := min(start+expungeChunkSize, len(toExpunge))
+			chunk := toExpunge[start:end]
+			chunkIDs := make([]string, len(chunk))
+			for i, rm := range chunk {
+				chunkIDs[i] = rm.meta.ID
+			}
+			freshMetas, err := s.account.Account().GetMessagesMetadata(ctx, chunkIDs)
+			if err != nil {
+				return err
+			}
+			freshByID := make(map[string]bridge.MessageMeta, len(freshMetas))
+			for _, m := range freshMetas {
+				freshByID[m.ID] = m
+			}
+
+			// Serialize post-metadata revalidation through DeleteMessages and UID/local
+			// cleanup under eventMu so no concurrent poll can publish a replacement UID
+			// mid-delete, and match strictly by exact (ID, UID, Deleted).
+			if err := s.account.WithEventLock(func() error {
+				stillDeleted := make(map[imap.UID]bridge.FolderMsg, len(chunk))
+				s.selected.WithLock(func(_ uint32, msgs []bridge.FolderMsg, _ *bridge.MailboxView) {
+					for _, m := range msgs {
+						if m.Deleted {
+							stillDeleted[m.UID] = m
+						}
+					}
+				})
+
+				var safeToDelete []string
+				localExpungeByUID := make(map[imap.UID]string, len(chunk))
+				forgetMatching := make(map[string]uint32, len(chunk))
+				var evictCacheIDs []string
+
+				for _, rm := range chunk {
+					cur, ok := stillDeleted[rm.uid]
+					if !ok || cur.Meta.ID != rm.meta.ID {
+						// This UID was already replaced, removed, or unmarked \Deleted
+						// while metadata I/O was in flight: never touch its replacement.
+						continue
+					}
+					id := rm.meta.ID
+					fm, exists := freshByID[id]
+					if !exists {
+						localExpungeByUID[rm.uid] = id
+						forgetMatching[id] = uint32(rm.uid)
+						evictCacheIDs = append(evictCacheIDs, id)
+						continue
+					}
+					if canPermanentlyDelete(s.folder.LabelID, rm.meta, fm, exclusiveLabels) {
+						safeToDelete = append(safeToDelete, id)
+						localExpungeByUID[rm.uid] = id
+						forgetMatching[id] = uint32(rm.uid)
+						evictCacheIDs = append(evictCacheIDs, id)
+						continue
+					}
+					if !fm.HasLabel(s.folder.LabelID) {
+						localExpungeByUID[rm.uid] = id
+						forgetMatching[id] = uint32(rm.uid)
+					}
+				}
+				if len(safeToDelete) > 0 {
+					if err := s.account.Account().DeleteMessages(ctx, safeToDelete); err != nil {
+						return err
+					}
+				}
+				if len(forgetMatching) > 0 {
+					if err := s.account.UIDs().ForgetMatching(s.folder.LabelID, forgetMatching); err != nil {
+						return err
+					}
+				}
+				for _, id := range evictCacheIDs {
+					s.account.BodyCache().Delete(id)
+				}
+				if len(localExpungeByUID) > 0 {
+					_ = s.selected.WithLockMut(func(_ uint32, msgs *[]bridge.FolderMsg, view *bridge.MailboxView) error {
+						for i := len(*msgs) - 1; i >= 0; i-- {
+							m := (*msgs)[i]
+							if wantID, ok := localExpungeByUID[m.UID]; !ok || wantID != m.Meta.ID {
+								continue
+							}
+							srvSeq := uint32(i + 1)
+							*msgs = append((*msgs)[:i], (*msgs)[i+1:]...)
+							if view != nil {
+								view.QueueExpunge(srvSeq)
+							}
+						}
+						return nil
+					})
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
 	ids := make([]string, len(toExpunge))
-	idSet := make(map[string]bool, len(toExpunge))
+	localExpungeSet := make(map[string]bool, len(toExpunge))
 	for i, rm := range toExpunge {
 		ids[i] = rm.meta.ID
-		idSet[rm.meta.ID] = true
+		localExpungeSet[rm.meta.ID] = true
 	}
 
-	ctx := context.Background()
-	var err error
-	switch {
-	case bridge.IsPermanentDeleteLabel(s.folder.LabelID):
-		err = s.account.Account().DeleteMessages(ctx, ids)
-	case !s.folder.Exclusive:
-		err = s.account.Account().UnlabelMessages(ctx, s.folder.LabelID, ids)
-	default:
-		err = s.account.Account().LabelMessages(ctx, bridge.LabelTrash, ids)
-	}
-	if err != nil {
-		return err
+	if !s.folder.Exclusive {
+		if err := s.account.Account().UnlabelMessages(ctx, s.folder.LabelID, ids); err != nil {
+			return err
+		}
+	} else {
+		if err := s.account.Account().LabelMessages(ctx, bridge.LabelTrash, ids); err != nil {
+			return err
+		}
 	}
 
 	if err := s.account.UIDs().Forget(s.folder.LabelID, ids...); err != nil {
 		return err
-	}
-	for _, id := range ids {
-		if bridge.IsPermanentDeleteLabel(s.folder.LabelID) {
-			s.account.BodyCache().Delete(id)
-		}
 	}
 
 	// Queue expunges ONCE on MailboxView; go-imap/v2 delivers them to the issuer via
 	// post-command Poll(w, true) (and omits Poll on CLOSE so CLOSE remains silent).
 	_ = s.selected.WithLockMut(func(_ uint32, msgs *[]bridge.FolderMsg, view *bridge.MailboxView) error {
 		for i := len(*msgs) - 1; i >= 0; i-- {
-			if !idSet[(*msgs)[i].Meta.ID] {
+			if !localExpungeSet[(*msgs)[i].Meta.ID] {
 				continue
 			}
 			srvSeq := uint32(i + 1)
@@ -1020,6 +1183,30 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uids *imap.UIDSet) error 
 		return nil
 	})
 	return nil
+}
+
+func canPermanentlyDelete(folderLabelID string, snapshotMeta, freshMeta bridge.MessageMeta, exclusiveLabels map[string]bool) bool {
+	if !freshMeta.HasLabel(folderLabelID) {
+		return false
+	}
+	for _, l := range freshMeta.LabelIDs {
+		if l != folderLabelID && exclusiveLabels[l] {
+			return false
+		}
+	}
+	if folderLabelID == bridge.LabelDrafts {
+		if !freshMeta.Draft {
+			return false
+		}
+		// Fail closed if the draft changed since the client marked this UID deleted.
+		if !snapshotMeta.Time.Equal(freshMeta.Time) ||
+			snapshotMeta.Size != freshMeta.Size ||
+			snapshotMeta.Subject != freshMeta.Subject ||
+			snapshotMeta.NumAttachments != freshMeta.NumAttachments {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
@@ -1059,6 +1246,9 @@ func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.App
 	if !ok {
 		return nil, errNoSuchMailbox
 	}
+	if bridge.IsVirtualAllMailLabel(destFolder.LabelID) {
+		return nil, errAllMailOp
+	}
 
 	if destFolder.LabelID == bridge.LabelSent {
 		msgIDHeader, rcpts := extractMsgIDAndRecipients(raw)
@@ -1096,16 +1286,12 @@ func (s *session) Append(mailbox string, r imap.LiteralReader, options *imap.App
 	}
 	// Reconcile events first so UID assignment happens in destination publication order.
 	_ = s.account.PollEventsOnce(ctx)
-	if u, ok := s.account.UIDs().Lookup(destFolder.LabelID, msgID); ok {
-		val, valErr := s.account.UIDs().UIDValidity(destFolder.LabelID)
-		if valErr == nil {
-			return &imap.AppendData{UIDValidity: val, UID: imap.UID(u)}, nil
-		}
-	}
-	// Destination folder not currently loaded: persist UID now so APPENDUID is durable.
-	uids, val, err := s.account.UIDs().AssignBatch(destFolder.LabelID, []string{msgID})
+	uids, val, okUIDs, err := s.account.ResolveOrReserveDestUIDs(destFolder.LabelID, []string{msgID})
 	if err != nil {
 		return nil, err
+	}
+	if !okUIDs {
+		return nil, nil
 	}
 	return &imap.AppendData{
 		UIDValidity: val,

@@ -50,12 +50,13 @@ type validityFile struct {
 // never reuses an older UIDVALIDITY under clock rollback or same-second rebuilds.
 // Invariant: persist mutations to disk before committing to in-memory state.
 type Store struct {
-	mu           sync.Mutex
-	mapPath      string
-	validityPath string
-	now          func() time.Time
-	folders      map[string]*FolderUIDs
-	highWater    map[string]uint32
+	mu             sync.Mutex
+	mapPath        string
+	validityPath   string
+	now            func() time.Time
+	folders        map[string]*FolderUIDs
+	highWater      map[string]uint32
+	loadedFromDisk map[string]map[string]bool
 }
 
 func SanitizeName(name string) string {
@@ -83,9 +84,10 @@ func OpenWithClock(dir, accountName string, now func() time.Time) (*Store, error
 		now = time.Now
 	}
 	s := &Store{
-		now:       now,
-		folders:   make(map[string]*FolderUIDs),
-		highWater: make(map[string]uint32),
+		now:            now,
+		folders:        make(map[string]*FolderUIDs),
+		highWater:      make(map[string]uint32),
+		loadedFromDisk: make(map[string]map[string]bool),
 	}
 	if dir == "" {
 		return s, nil
@@ -123,6 +125,13 @@ func (s *Store) load() error {
 			for k, f := range s.folders {
 				if f.MsgToUID == nil {
 					f.MsgToUID = make(map[string]uint32)
+				}
+				if len(f.MsgToUID) > 0 {
+					ids := make(map[string]bool, len(f.MsgToUID))
+					for id := range f.MsgToUID {
+						ids[id] = true
+					}
+					s.loadedFromDisk[k] = ids
 				}
 				if f.UIDValidity > s.highWater[k] {
 					s.highWater[k] = f.UIDValidity
@@ -225,6 +234,152 @@ func (s *Store) Forget(folderKey string, msgIDs ...string) error {
 	return s.commitLocked(stagedFolders, s.highWater, false, true)
 }
 
+// LoadedFromDiskIDs returns the subset of candidateIDs whose persisted UIDs were
+// loaded from disk on Open and have not yet been verified by a cold folder load.
+func (s *Store) LoadedFromDiskIDs(folderKey string, candidateIDs []string) []string {
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	diskIDs := s.loadedFromDisk[folderKey]
+	if len(diskIDs) == 0 {
+		return nil
+	}
+	var out []string
+	for _, id := range candidateIDs {
+		if diskIDs[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// ForgetMatching removes each msgID only when its currently mapped UID matches
+// expected[msgID], preventing an expunge of an old UID from erasing a newer reissue.
+func (s *Store) ForgetMatching(folderKey string, expected map[string]uint32) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.folders[folderKey]
+	if !ok {
+		return nil
+	}
+	staged := existing.clone()
+	dirty := false
+	for id, wantUID := range expected {
+		if curUID, exists := staged.MsgToUID[id]; exists && curUID == wantUID {
+			delete(staged.MsgToUID, id)
+			dirty = true
+		}
+	}
+	if !dirty {
+		return nil
+	}
+	stagedFolders := s.cloneFoldersWithLocked(folderKey, staged)
+	return s.commitLocked(stagedFolders, s.highWater, false, true)
+}
+
+// ForgetAcrossUnloaded removes msgIDs from every persisted folder NOT in loadedFolders
+// in a single atomic commit so unloaded folders cannot reuse stale UIDs after an edit.
+func (s *Store) ForgetAcrossUnloaded(loadedFolders map[string]bool, msgIDs ...string) error {
+	if len(msgIDs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dirty := false
+	stagedFolders := make(map[string]*FolderUIDs, len(s.folders))
+	for k, f := range s.folders {
+		if loadedFolders[k] {
+			stagedFolders[k] = f
+			continue
+		}
+		var cp *FolderUIDs
+		for _, id := range msgIDs {
+			if _, exists := f.MsgToUID[id]; exists {
+				if cp == nil {
+					cp = f.clone()
+				}
+				delete(cp.MsgToUID, id)
+				dirty = true
+			}
+		}
+		if cp != nil {
+			stagedFolders[k] = cp
+		} else {
+			stagedFolders[k] = f
+		}
+	}
+	if !dirty {
+		return nil
+	}
+	return s.commitLocked(stagedFolders, s.highWater, false, true)
+}
+
+// ApplyFolderChanges atomically applies removals, reissues, optional full-snapshot
+// pruning (when presentSnapshot != nil), and monotonic UID assignment (> minUID)
+// in a single durable disk commit before mutating in-memory state.
+func (s *Store) ApplyFolderChanges(
+	folderKey string,
+	forgetIDs []string,
+	assignIDs []string,
+	minUID uint32,
+	presentSnapshot map[string]bool,
+) (uids []uint32, uidValidity uint32, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stagedFolders, stagedHW, f, dirtyVal, dirtyMap := s.stageFolderLocked(folderKey, false)
+
+	if presentSnapshot != nil {
+		for id := range f.MsgToUID {
+			if !presentSnapshot[id] {
+				delete(f.MsgToUID, id)
+				dirtyMap = true
+			}
+		}
+	}
+	for _, id := range forgetIDs {
+		if _, exists := f.MsgToUID[id]; exists {
+			delete(f.MsgToUID, id)
+			dirtyMap = true
+		}
+	}
+
+	if minUID > f.NextUID {
+		f.NextUID = minUID
+		dirtyMap = true
+	}
+
+	uids = make([]uint32, len(assignIDs))
+	for i, id := range assignIDs {
+		if u, ok := f.MsgToUID[id]; ok && u > minUID {
+			uids[i] = u
+			continue
+		}
+		f.NextUID++
+		if f.NextUID == 0 {
+			f.NextUID = 1
+		}
+		f.MsgToUID[id] = f.NextUID
+		uids[i] = f.NextUID
+		dirtyMap = true
+	}
+
+	if err := s.commitLocked(stagedFolders, stagedHW, dirtyVal, dirtyMap); err != nil {
+		return nil, 0, err
+	}
+	if presentSnapshot != nil {
+		delete(s.loadedFromDisk, folderKey)
+	}
+	return uids, f.UIDValidity, nil
+}
+
 // ReconcileAssign requires orderedIDs to be a complete folder snapshot; absent IDs are pruned.
 func (s *Store) ReconcileAssign(folderKey string, orderedIDs []string) (uids []uint32, uidValidity uint32, err error) {
 	s.mu.Lock()
@@ -260,6 +415,7 @@ func (s *Store) ReconcileAssign(folderKey string, orderedIDs []string) (uids []u
 	if err := s.commitLocked(stagedFolders, stagedHW, dirtyVal, dirtyMap); err != nil {
 		return nil, 0, err
 	}
+	delete(s.loadedFromDisk, folderKey)
 	return uids, f.UIDValidity, nil
 }
 

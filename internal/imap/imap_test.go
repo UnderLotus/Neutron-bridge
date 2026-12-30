@@ -712,7 +712,7 @@ func TestCopyAndMoveGuardsAndCopyUID(t *testing.T) {
 		t.Fatalf("Starred count after rejected same-mailbox MOVE = %+v, want 1", st)
 	}
 
-	if _, err := c.Select("All Mail", nil).Wait(); err != nil {
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
 		t.Fatal(err)
 	}
 	mvRes, err := c.Move(seq12, "Starred").Wait()
@@ -721,5 +721,403 @@ func TestCopyAndMoveGuardsAndCopyUID(t *testing.T) {
 	}
 	if mvRes != nil && (mvRes.DestUIDs != nil || mvRes.SourceUIDs != nil) {
 		t.Fatalf("reversed-order MOVE emitted lying COPYUID: %+v", mvRes)
+	}
+
+	// All Mail is a virtual view: COPY into, MOVE in/out, EXPUNGE, and APPEND must be rejected.
+	if _, err := c.Copy(seq1, "All Mail").Wait(); err == nil {
+		t.Fatal("COPY into All Mail must be rejected")
+	}
+	if _, err := c.Move(seq1, "All Mail").Wait(); err == nil {
+		t.Fatal("MOVE into All Mail must be rejected")
+	}
+	appAll := c.Append("All Mail", int64(len("Subject: x\r\n\r\nhi")), nil)
+	_, _ = appAll.Write([]byte("Subject: x\r\n\r\nhi"))
+	_ = appAll.Close()
+	if _, err := appAll.Wait(); err == nil {
+		t.Fatal("APPEND into All Mail must be rejected")
+	}
+	selAll, err := c.Select("All Mail", nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range selAll.PermanentFlags {
+		if f == imap.FlagDeleted {
+			t.Fatalf("All Mail must not advertise permanent \\Deleted flag: %v", selAll.PermanentFlags)
+		}
+	}
+	if _, err := c.Move(seq1, "Archive").Wait(); err == nil {
+		t.Fatal("MOVE out of All Mail must be rejected")
+	}
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err == nil {
+		t.Fatal("STORE +FLAGS (\\Deleted) in All Mail must be rejected")
+	}
+	// Ordinary non-destructive CLOSE on All Mail must succeed and leave selected state.
+	if err := c.UnselectAndExpunge().Wait(); err != nil {
+		t.Fatalf("CLOSE on All Mail failed: %v", err)
+	}
+	if _, err := c.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect(); err == nil {
+		t.Fatal("expected FETCH after CLOSE on All Mail to fail (unselected)")
+	}
+}
+
+func TestExpungePermanentDeleteReverifiesLabelsAndProtectsRestoredMessage(t *testing.T) {
+	b := bridge.NewMemoryBackend()
+	acc := bridge.NewMemoryAccount("u@example.org", "pw")
+	now := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	acc.AddRawMessage("m-keep", []string{bridge.LabelTrash, bridge.LabelAllMail}, false, now, "Subject: Restored\r\n\r\nkeep me")
+	acc.AddRawMessage("m-gone", []string{bridge.LabelTrash, bridge.LabelAllMail}, false, now.Add(time.Second), "Subject: Gone\r\n\r\ndelete me")
+	acc.AddRawMessage("m-spam", []string{bridge.LabelSpam, bridge.LabelAllMail}, false, now.Add(2*time.Second), "Subject: Spam\r\n\r\njunk")
+	b.AddAccount(acc)
+
+	hub := bridge.NewAccountHub(b, bridge.HubOptions{PollInterval: time.Hour})
+	defer hub.Close()
+	addr, stop := startTestIMAP(t, hub, nbimap.Options{InsecureAuth: true})
+	defer stop()
+
+	c := dialAndLogin(t, addr, "u@example.org", "pw", nil)
+	defer c.Close()
+
+	if _, err := c.Select("Trash", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// Warm BodyCache for m-keep to verify it is not evicted when skipped from permanent delete.
+	var seq12 imap.SeqSet
+	seq12.AddRange(1, 2)
+	if _, err := c.Fetch(seq12, &imap.FetchOptions{
+		BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+	}).Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store(seq12, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another device restoring m-keep to INBOX before our next poll.
+	acc.SetLabelsExternal("m-keep", []string{bridge.LabelInbox, bridge.LabelAllMail})
+
+	if err := c.Expunge().Close(); err != nil {
+		t.Fatalf("Expunge Trash: %v", err)
+	}
+	if !acc.HasMessage("m-keep") {
+		t.Fatal("m-keep was permanently deleted despite having been restored to INBOX")
+	}
+	if acc.HasMessage("m-gone") {
+		t.Fatal("m-gone should have been permanently deleted from Trash")
+	}
+
+	// Spam EXPUNGE must move to Trash instead of permanently deleting.
+	if _, err := c.Select("Spam", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var seq1 imap.SeqSet
+	seq1.AddNum(1)
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Expunge().Close(); err != nil {
+		t.Fatalf("Expunge Spam: %v", err)
+	}
+	if !acc.HasMessage("m-spam") {
+		t.Fatal("m-spam was permanently deleted instead of moved to Trash")
+	}
+	metas, err := acc.GetMessagesMetadata(t.Context(), []string{"m-spam"})
+	if err != nil || len(metas) != 1 || !metas[0].HasLabel(bridge.LabelTrash) {
+		t.Fatalf("m-spam metadata after Spam EXPUNGE = %+v (err=%v), want LabelTrash", metas, err)
+	}
+}
+
+func TestDraftContentUpdateInvalidatesCacheAndReissuesUID(t *testing.T) {
+	b := bridge.NewMemoryBackend()
+	acc := bridge.NewMemoryAccount("u@example.org", "pw")
+	now := time.Date(2025, 6, 2, 12, 0, 0, 0, time.UTC)
+	acc.AddRawMessage("d1", []string{bridge.LabelDrafts, bridge.LabelAllMail}, false, now, "Subject: Draft v1\r\n\r\nbody-v1")
+	b.AddAccount(acc)
+
+	hub := bridge.NewAccountHub(b, bridge.HubOptions{PollInterval: time.Hour})
+	defer hub.Close()
+	addr, stop := startTestIMAP(t, hub, nbimap.Options{InsecureAuth: true})
+	defer stop()
+
+	c := dialAndLogin(t, addr, "u@example.org", "pw", nil)
+	defer c.Close()
+
+	if _, err := c.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var seq1 imap.SeqSet
+	seq1.AddNum(1)
+	fullSec := &imap.FetchItemBodySection{Peek: true}
+	r1, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r1) != 1 || !strings.Contains(string(r1[0].FindBodySection(fullSec)), "body-v1") {
+		t.Fatalf("initial Draft fetch = %+v err=%v", r1, err)
+	}
+	uid1 := r1[0].UID
+
+	// Update draft body externally (ContentChanged=true) followed by a flag update in the same poll.
+	acc.UpdateExternalContent("d1", "Subject: Draft v2\r\n\r\nbody-v2", now.Add(time.Minute))
+	_ = acc.SetRead(t.Context(), []string{"d1"}, false)
+
+	active, err := hub.Login(t.Context(), "u@example.org", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := active.PollEventsOnce(t.Context()); err != nil {
+		t.Fatalf("PollEventsOnce: %v", err)
+	}
+	if err := c.Noop().Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r2) != 1 {
+		t.Fatalf("updated Draft fetch = %+v err=%v", r2, err)
+	}
+	if r2[0].UID <= uid1 {
+		t.Fatalf("draft content update did not reissue UID: old=%d new=%d", uid1, r2[0].UID)
+	}
+	if !strings.Contains(string(r2[0].FindBodySection(fullSec)), "body-v2") {
+		t.Fatalf("draft fetch returned stale body: %q", string(r2[0].FindBodySection(fullSec)))
+	}
+
+	// Regression: marking draft v2 deleted, editing externally to v3 before polling,
+	// then issuing UID EXPUNGE <uid2> must NOT delete v3.
+	uid2 := r2[0].UID
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	acc.UpdateExternalContent("d1", "Subject: Draft v3\r\n\r\nbody-v3", now.Add(2*time.Minute))
+	var oldUIDSet imap.UIDSet
+	oldUIDSet.AddNum(uid2)
+	if err := c.UIDExpunge(oldUIDSet).Close(); err != nil {
+		t.Fatalf("UID EXPUNGE old draft UID: %v", err)
+	}
+	if !acc.HasMessage("d1") {
+		t.Fatal("UID EXPUNGE of stale draft UID deleted newer draft v3")
+	}
+	r3, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r3) != 1 || r3[0].UID <= uid2 || !strings.Contains(string(r3[0].FindBodySection(fullSec)), "body-v3") {
+		t.Fatalf("draft v3 fetch after safe UID EXPUNGE = %+v err=%v", r3, err)
+	}
+
+	// Regression: warm draft edited externally followed by ReloadFolder (RefreshMail path)
+	// must reissue UID and serve the updated body, never stale cache.
+	uid3 := r3[0].UID
+	acc.UpdateExternalContent("d1", "Subject: Draft v4\r\n\r\nbody-v4", now.Add(3*time.Minute))
+	if err := active.ReloadFolder(t.Context(), bridge.LabelDrafts); err != nil {
+		t.Fatalf("ReloadFolder(Drafts): %v", err)
+	}
+	if err := c.Noop().Wait(); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r4) != 1 || r4[0].UID <= uid3 || !strings.Contains(string(r4[0].FindBodySection(fullSec)), "body-v4") {
+		t.Fatalf("draft v4 fetch after ReloadFolder = %+v err=%v", r4, err)
+	}
+
+	// Drain the already-reloaded v4 event so the mid-IO test actually reaches GetMessagesMetadata.
+	if err := active.PollEventsOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Noop().Wait(); err != nil {
+		t.Fatal(err)
+	}
+	r4Cur, err := c.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil || len(r4Cur) != 1 {
+		t.Fatalf("r4Cur = %+v err=%v", r4Cur, err)
+	}
+	uid4 := r4Cur[0].UID
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	hookFired := false
+	acc.SetOnGetMessagesMetadata(func(_ []string) {
+		acc.SetOnGetMessagesMetadata(nil)
+		hookFired = true
+		// Same timestamp, same byte length, same subject, 0 attachments as v4.
+		acc.UpdateExternalContent("d1", "Subject: Draft v4\r\n\r\nbody-v5", now.Add(3*time.Minute))
+		_ = active.PollEventsOnce(t.Context())
+	})
+	var uid4Set imap.UIDSet
+	uid4Set.AddNum(uid4)
+	if err := c.UIDExpunge(uid4Set).Close(); err != nil {
+		t.Fatalf("UID EXPUNGE during mid-IO edit: %v", err)
+	}
+	if !hookFired {
+		t.Fatal("expected GetMessagesMetadata hook to run during UID EXPUNGE")
+	}
+	if !acc.HasMessage("d1") {
+		t.Fatal("UID EXPUNGE deleted replacement draft published during metadata I/O")
+	}
+	r5, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r5) != 1 || r5[0].UID <= uid4 || !strings.Contains(string(r5[0].FindBodySection(fullSec)), "body-v5") {
+		t.Fatalf("replacement draft v5 after mid-IO UID EXPUNGE = uid:%d (want >%d) body:%q err=%v",
+			r5[0].UID, uid4, string(r5[0].FindBodySection(fullSec)), err)
+	}
+
+	// Regression: destructive EXPUNGE must fail closed when event drain stops with More=true.
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	acc.SetForceEventMore(true)
+	if err := c.Expunge().Close(); err == nil {
+		t.Fatal("expected permanent EXPUNGE to fail closed when event stream stops with More=true")
+	}
+	acc.SetForceEventMore(false)
+	if !acc.HasMessage("d1") {
+		t.Fatal("d1 was deleted despite incomplete event drain")
+	}
+	// Clear \Deleted before testing STORE -> CLOSE replacement isolation.
+	if err := c.Store(seq1, &imap.StoreFlags{Op: imap.StoreFlagsDel, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regression: UID STORE +FLAGS.SILENT (\Seen \Deleted) on an old draft UID while a
+	// concurrent edit + poll replaces it during SetRead must NOT mark the new UID
+	// \Deleted, so a subsequent CLOSE leaves the replacement draft untouched.
+	uid5 := r5[0].UID
+	storeHookFired := false
+	acc.SetOnSetRead(func(_ []string) {
+		acc.SetOnSetRead(nil)
+		storeHookFired = true
+		acc.UpdateExternalContent("d1", "Subject: Draft v6\r\n\r\nbody-v6-keep", now.Add(4*time.Minute))
+		_ = active.PollEventsOnce(t.Context())
+	})
+	var uid5Set imap.UIDSet
+	uid5Set.AddNum(uid5)
+	if err := c.Store(uid5Set, &imap.StoreFlags{
+		Op:     imap.StoreFlagsAdd,
+		Silent: true,
+		Flags:  []imap.Flag{imap.FlagSeen, imap.FlagDeleted},
+	}, nil).Close(); err != nil {
+		t.Fatalf("UID STORE during replacement: %v", err)
+	}
+	if !storeHookFired {
+		t.Fatal("expected SetRead hook to run during UID STORE")
+	}
+	if err := c.UnselectAndExpunge().Wait(); err != nil {
+		t.Fatalf("CLOSE after replaced UID STORE: %v", err)
+	}
+	if !acc.HasMessage("d1") {
+		t.Fatal("CLOSE permanently deleted replacement draft v6 after UID STORE on old UID")
+	}
+	if _, err := c.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	r6, err := c.Fetch(seq1, &imap.FetchOptions{UID: true, Flags: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(r6) != 1 || r6[0].UID <= uid5 || !strings.Contains(string(r6[0].FindBodySection(fullSec)), "body-v6-keep") {
+		t.Fatalf("draft v6 after STORE->CLOSE = %+v err=%v", r6, err)
+	}
+	for _, f := range r6[0].Flags {
+		if f == imap.FlagDeleted {
+			t.Fatalf("replacement draft v6 inherited \\Deleted flag: %v", r6[0].Flags)
+		}
+	}
+}
+
+func TestColdDraftFolderReissuesUIDOnUnloadedEditAndRestartWhileKeepingInboxStable(t *testing.T) {
+	cfgDir := t.TempDir()
+	now := time.Date(2025, 6, 3, 12, 0, 0, 0, time.UTC)
+
+	// Run 1: cold-load Drafts (d1 -> UID 1) and INBOX (m1 -> UID 1), persisted to cfgDir.
+	b1 := bridge.NewMemoryBackend()
+	acc1 := bridge.NewMemoryAccount("u@example.org", "pw")
+	acc1.AddRawMessage("d1", []string{bridge.LabelDrafts, bridge.LabelAllMail}, false, now, "Subject: Draft\r\n\r\ndraft-v1")
+	acc1.AddRawMessage("m1", []string{bridge.LabelInbox, bridge.LabelAllMail}, false, now, "Subject: Mail\r\n\r\nmail-v1")
+	b1.AddAccount(acc1)
+
+	hub1 := bridge.NewAccountHub(b1, bridge.HubOptions{ConfigDir: cfgDir, PollInterval: time.Hour})
+	addr1, stop1 := startTestIMAP(t, hub1, nbimap.Options{InsecureAuth: true})
+	c1 := dialAndLogin(t, addr1, "u@example.org", "pw", nil)
+	if _, err := c1.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var seq1 imap.SeqSet
+	seq1.AddNum(1)
+	dRun1, err := c1.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil || len(dRun1) != 1 || dRun1[0].UID != 1 {
+		t.Fatalf("run1 Drafts = %+v err=%v", dRun1, err)
+	}
+	if _, err := c1.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	mRun1, err := c1.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil || len(mRun1) != 1 || mRun1[0].UID != 1 {
+		t.Fatalf("run1 INBOX = %+v err=%v", mRun1, err)
+	}
+	_ = c1.Close()
+	stop1()
+	_ = hub1.Close()
+
+	// Run 2 (live edit while Drafts is unloaded + offline edit across restart):
+	// Select ONLY All Mail, edit d1 -> v2, poll events, then cold-load Drafts and INBOX.
+	b2 := bridge.NewMemoryBackend()
+	acc2 := bridge.NewMemoryAccount("u@example.org", "pw")
+	acc2.AddRawMessage("d1", []string{bridge.LabelDrafts, bridge.LabelAllMail}, false, now, "Subject: Draft\r\n\r\ndraft-v1")
+	acc2.AddRawMessage("m1", []string{bridge.LabelInbox, bridge.LabelAllMail}, false, now, "Subject: Mail\r\n\r\nmail-v1")
+	b2.AddAccount(acc2)
+
+	hub2 := bridge.NewAccountHub(b2, bridge.HubOptions{ConfigDir: cfgDir, PollInterval: time.Hour})
+	addr2, stop2 := startTestIMAP(t, hub2, nbimap.Options{InsecureAuth: true})
+	c2 := dialAndLogin(t, addr2, "u@example.org", "pw", nil)
+	if _, err := c2.Select("All Mail", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	acc2.UpdateExternalContent("d1", "Subject: Draft\r\n\r\ndraft-v2", now.Add(time.Minute))
+	active2, err := hub2.Login(t.Context(), "u@example.org", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := active2.PollEventsOnce(t.Context()); err != nil {
+		t.Fatalf("PollEventsOnce while Drafts unloaded: %v", err)
+	}
+
+	if _, err := c2.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	fullSec := &imap.FetchItemBodySection{Peek: true}
+	dRun2, err := c2.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(dRun2) != 1 || dRun2[0].UID <= 1 || !strings.Contains(string(dRun2[0].FindBodySection(fullSec)), "draft-v2") {
+		t.Fatalf("run2 cold Drafts after unloaded edit = %+v err=%v, want UID > 1 and draft-v2", dRun2, err)
+	}
+	if _, err := c2.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	mRun2, err := c2.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil || len(mRun2) != 1 || mRun2[0].UID != 1 {
+		t.Fatalf("run2 INBOX should retain stable UID 1, got %+v err=%v", mRun2, err)
+	}
+	uidRun2 := dRun2[0].UID
+	_ = c2.Close()
+	stop2()
+	_ = hub2.Close()
+
+	// Run 3 (offline draft edit with no replayable event):
+	// Drafts must reissue UID (> uidRun2) on cold load while INBOX still retains UID 1.
+	b3 := bridge.NewMemoryBackend()
+	acc3 := bridge.NewMemoryAccount("u@example.org", "pw")
+	acc3.AddRawMessage("d1", []string{bridge.LabelDrafts, bridge.LabelAllMail}, false, now.Add(2*time.Minute), "Subject: Draft\r\n\r\ndraft-v3-offline")
+	acc3.AddRawMessage("m1", []string{bridge.LabelInbox, bridge.LabelAllMail}, false, now, "Subject: Mail\r\n\r\nmail-v1")
+	b3.AddAccount(acc3)
+
+	hub3 := bridge.NewAccountHub(b3, bridge.HubOptions{ConfigDir: cfgDir, PollInterval: time.Hour})
+	defer hub3.Close()
+	addr3, stop3 := startTestIMAP(t, hub3, nbimap.Options{InsecureAuth: true})
+	defer stop3()
+	c3 := dialAndLogin(t, addr3, "u@example.org", "pw", nil)
+	defer c3.Close()
+
+	if _, err := c3.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	dRun3, err := c3.Fetch(seq1, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{fullSec}}).Collect()
+	if err != nil || len(dRun3) != 1 || dRun3[0].UID <= uidRun2 || !strings.Contains(string(dRun3[0].FindBodySection(fullSec)), "draft-v3-offline") {
+		t.Fatalf("run3 cold Drafts after offline edit = %+v err=%v, want UID > %d and draft-v3-offline", dRun3, err, uidRun2)
+	}
+	if _, err := c3.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	mRun3, err := c3.Fetch(seq1, &imap.FetchOptions{UID: true}).Collect()
+	if err != nil || len(mRun3) != 1 || mRun3[0].UID != 1 {
+		t.Fatalf("run3 INBOX should retain stable UID 1, got %+v err=%v", mRun3, err)
 	}
 }

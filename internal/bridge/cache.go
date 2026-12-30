@@ -3,6 +3,7 @@ package bridge
 import (
 	"container/list"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,8 @@ type BodyCache struct {
 	msgBytes    int64
 	attBytes    int64
 	touchSeq    uint64
+	epoch       uint64
+	gen         map[string]uint64
 	msgLL       *list.List
 	attLL       *list.List
 	items       map[string]*list.Element
@@ -57,6 +60,7 @@ func NewBodyCache(maxBytes int64) *BodyCache {
 	return &BodyCache{
 		maxBytes:    maxBytes,
 		attMaxBytes: maxBytes - msgReserve,
+		gen:         make(map[string]uint64),
 		msgLL:       list.New(),
 		attLL:       list.New(),
 		items:       make(map[string]*list.Element),
@@ -88,7 +92,7 @@ func (c *BodyCache) getAny(key string) (any, bool) {
 	return ent.val, true
 }
 
-func (c *BodyCache) putAny(key, msgID string, class cacheClass, val any, size int64) {
+func (c *BodyCache) putAny(key, msgID string, class cacheClass, val any, size int64, checkGen bool, expectedEpoch, expectedGen uint64) {
 	if size < 0 {
 		size = 0
 	}
@@ -99,6 +103,10 @@ func (c *BodyCache) putAny(key, msgID string, class cacheClass, val any, size in
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if checkGen && (c.epoch != expectedEpoch || c.gen[msgID] != expectedGen) {
+		return
+	}
 
 	if size > limit {
 		if el, ok := c.items[key]; ok {
@@ -219,18 +227,41 @@ func (c *BodyCache) removeEntryLocked(el *list.Element, ent *cacheEntry) {
 }
 
 func (c *BodyCache) getOrLoadAny(ctx context.Context, key, msgID string, class cacheClass, load func(context.Context) (any, int64, error)) (any, error) {
-	if val, ok := c.getAny(key); ok {
+	c.mu.Lock()
+	if el, ok := c.items[key]; ok {
+		ent := el.Value.(*cacheEntry)
+		c.touchSeq++
+		ent.touch = c.touchSeq
+		c.listFor(ent.class).MoveToFront(el)
+		val := ent.val
+		c.mu.Unlock()
 		return val, nil
 	}
-	ch := c.sf.DoChan(key, func() (any, error) {
-		if val, ok := c.getAny(key); ok {
-			return val, nil
+	startEpoch := c.epoch
+	startGen := c.gen[msgID]
+	c.mu.Unlock()
+
+	sfKey := fmt.Sprintf("%s#%d:%d", key, startEpoch, startGen)
+	ch := c.sf.DoChan(sfKey, func() (any, error) {
+		c.mu.Lock()
+		if c.epoch == startEpoch && c.gen[msgID] == startGen {
+			if el, ok := c.items[key]; ok {
+				ent := el.Value.(*cacheEntry)
+				c.touchSeq++
+				ent.touch = c.touchSeq
+				c.listFor(ent.class).MoveToFront(el)
+				val := ent.val
+				c.mu.Unlock()
+				return val, nil
+			}
 		}
+		c.mu.Unlock()
+
 		val, size, err := load(ctx)
 		if err != nil {
 			return nil, err
 		}
-		c.putAny(key, msgID, class, val, size)
+		c.putAny(key, msgID, class, val, size, true, startEpoch, startGen)
 		return val, nil
 	})
 	select {
@@ -271,12 +302,25 @@ func (c *BodyCache) SizeOf(msgID string) (int64, bool) {
 }
 
 func (c *BodyCache) Put(key string, data []byte) {
-	c.putAny(key, key, classMsg, data, int64(len(data)))
+	c.putAny(key, key, classMsg, data, int64(len(data)), false, 0, 0)
+}
+
+func (c *BodyCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.epoch++
+	c.msgLL.Init()
+	c.attLL.Init()
+	c.items = make(map[string]*list.Element)
+	c.byMsg = make(map[string]map[string]struct{})
+	c.msgBytes = 0
+	c.attBytes = 0
 }
 
 func (c *BodyCache) Delete(msgID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen[msgID]++
 	if el, ok := c.items[msgID]; ok {
 		c.removeEntryLocked(el, el.Value.(*cacheEntry))
 	}

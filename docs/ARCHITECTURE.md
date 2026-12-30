@@ -157,6 +157,7 @@ type Account interface {
     Addresses(ctx context.Context) ([]Address, error)
     Folders(ctx context.Context) ([]Folder, error)
     ListMetadataPage(ctx context.Context, labelID string, page, pageSize int) (total int, msgs []MessageMeta, err error)
+    GetMessagesMetadata(ctx context.Context, msgIDs []string) ([]MessageMeta, error)
     FetchMessage(ctx context.Context, msgID string) (*MessageContent, error)
     FetchAttachment(ctx context.Context, msgID, addrID string, att AttachmentInfo) ([]byte, error)
 
@@ -191,7 +192,7 @@ type Account interface {
   - `--read-only` enforces **process-wide** read-only mode: every `SELECT` returns `ReadOnly: true`, all IMAP mutations (`STORE`, `EXPUNGE`, `COPY`, `MOVE`, `APPEND`, `CREATE`, `DELETE`, `RENAME`) return `NO [READ-ONLY]`, implicit `\Seen` on non-PEEK `BODY[]` fetches is suppressed, `CLOSE` does not expunge, and SMTP is disabled.
   - `EXAMINE` enforces read-only on the **selected mailbox only** (suppressing `STORE`, `EXPUNGE`, `MOVE`, implicit `\Seen`, and `CLOSE` expunge on that mailbox; unrelated mailbox commands such as `APPEND Sent` remain governed by server `--read-only`).
   - `--no-sync-seen`: suppresses `\Seen` writeback even when writable.
-- **Safe deletion (writable mode)**: `EXPUNGE` in `Trash`, `Spam`, or `Drafts` permanently deletes (`DeleteMessages`); in `Starred`, `All Mail`, or `Labels/*` unlabels (`UnlabelMessages`); in exclusive folders (`INBOX`, `Archive`, `Sent`, custom folders) moves to `Trash`.
+- **Safe deletion (writable mode)**: `EXPUNGE` permanently deletes (`DeleteMessages`) only in `Trash` and `Drafts` after draining pending events and re-verifying live Proton labels/draft revision per chunk; unlabels (`UnlabelMessages`) in `Starred` and `Labels/*`; moves to `Trash` in exclusive folders (`INBOX`, `Archive`, `Sent`, `Spam`, custom folders); and rejects destructive/move/append/copy-into operations on virtual `All Mail` (while allowing ordinary non-destructive `CLOSE`).
 - **`SEARCH` Semantics**:
   - Metadata criteria (`UID`, `SINCE`, `BEFORE`, `FROM`, `TO`, `SUBJECT`, `SEEN`, `UNSEEN`, `FLAGGED`, `LARGER`, `SMALLER`) run purely in-memory against cached `MessageMeta` (0 API calls).
   - Uncached `BODY`/`TEXT` searches over a folder larger than `--max-body-search` (default `200`) return an explicit IMAP `NO [LIMIT]` error instead of silently returning incomplete results.
@@ -212,7 +213,7 @@ type Account interface {
   - External recipients → `ClearScheme` + `NoSignature` (noting `go-proton-api` `message_send_types.go:219–226` forbids `ClearScheme` + `DetachedSignature` on `text/html`).
 - **Delivery reconciliation & threading:**
   - `In-Reply-To` performs best-effort `ParentID` lookup against existing messages by `ExternalID`.
-  - When `SendDraft` fails on a dropped connection or ambiguous non-4xx error, reconcile by `draft.ID`: return `250 OK` only on positive Sent evidence (`MessageFlagSent`, `Sent`, or `All Sent`), return `451` only if confirmed still a draft, and return `554` (`ErrDeliveryUncertain`) otherwise so SMTP clients do not blindly retry uncertain deliveries.
+  - When `SendDraft` fails on a dropped connection or ambiguous non-4xx error, reconcile by `draft.ID` (re-checking after a short delay if still draft): return `250 OK` only on positive Sent evidence (`MessageFlagSent`, `Sent`, or `All Sent`), and return `554` (`ErrDeliveryUncertain`) otherwise so SMTP clients do not blindly retry uncertain deliveries.
   - After confirmed `250 OK`, trigger an asynchronous background event poll to index the `Sent` message without blocking the SMTP response.
 
 ---

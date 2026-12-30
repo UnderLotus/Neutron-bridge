@@ -1,18 +1,21 @@
 package proton
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ProtonMail/gluon/rfc822"
 	goproton "github.com/ProtonMail/go-proton-api"
 
 	"github.com/UnderLotus/Neutron-bridge/internal/bridge"
@@ -177,6 +180,26 @@ func (a *AccountAdapter) ListMetadataPage(ctx context.Context, labelID string, p
 	return -1, out, nil
 }
 
+func (a *AccountAdapter) GetMessagesMetadata(ctx context.Context, msgIDs []string) ([]bridge.MessageMeta, error) {
+	if len(msgIDs) == 0 {
+		return nil, nil
+	}
+	const chunkSize = 150
+	out := make([]bridge.MessageMeta, 0, len(msgIDs))
+	for start := 0; start < len(msgIDs); start += chunkSize {
+		end := min(start+chunkSize, len(msgIDs))
+		chunk := msgIDs[start:end]
+		metas, err := a.sess.GetMessageMetadataPage(ctx, 0, len(chunk), goproton.MessageFilter{ID: chunk})
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range metas {
+			out = append(out, convertMetadata(m))
+		}
+	}
+	return out, nil
+}
+
 func (a *AccountAdapter) FetchMessage(ctx context.Context, msgID string) (*bridge.MessageContent, error) {
 	return a.sess.FetchMessage(ctx, msgID)
 }
@@ -240,6 +263,10 @@ func (a *AccountAdapter) DeleteMessages(ctx context.Context, msgIDs []string) er
 }
 
 func (a *AccountAdapter) ImportMessage(ctx context.Context, addrID, labelID string, unread bool, raw []byte) (string, error) {
+	if labelID == bridge.LabelDrafts {
+		return a.importDraft(ctx, raw)
+	}
+
 	opCtx, release, err := a.sess.beginOp(ctx)
 	if err != nil {
 		return "", err
@@ -254,12 +281,13 @@ func (a *AccountAdapter) ImportMessage(ctx context.Context, addrID, labelID stri
 		return "", fmt.Errorf("no unlocked keyring for address %q", addrID)
 	}
 
+	flags := a.importFlagsForMessage(labelID, raw)
 	req := goproton.ImportReq{
 		Metadata: goproton.ImportMetadata{
 			AddressID: addrID,
 			LabelIDs:  []string{labelID},
 			Unread:    goproton.Bool(unread),
-			Flags:     goproton.MessageFlagReceived,
+			Flags:     flags,
 		},
 		Message: raw,
 	}
@@ -272,6 +300,111 @@ func (a *AccountAdapter) ImportMessage(ctx context.Context, addrID, labelID stri
 		return "", err
 	}
 	return res.MessageID, nil
+}
+
+func (a *AccountAdapter) importDraft(ctx context.Context, raw []byte) (string, error) {
+	addrs, err := a.Addresses(ctx)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := bridge.ParseDraftMIME(raw, addrs)
+	if err != nil {
+		return "", err
+	}
+
+	opCtx, release, err := a.sess.beginOp(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	kr, ok := a.sess.ExactKeyRingForAddress(parsed.SenderAddr.ID)
+	if !ok {
+		return "", fmt.Errorf("no unlocked keyring for draft address %q (%s)", parsed.SenderAddr.Email, parsed.SenderAddr.ID)
+	}
+
+	mimeType := rfc822.TextPlain
+	if parsed.BodyMIMEType == string(rfc822.TextHTML) {
+		mimeType = rfc822.TextHTML
+	}
+	draftReq := goproton.CreateDraftReq{
+		Message: goproton.DraftTemplate{
+			Subject:    parsed.Subject,
+			Sender:     parsed.From,
+			ToList:     parsed.ToList,
+			CCList:     parsed.CCList,
+			BCCList:    parsed.BCCList,
+			Body:       parsed.Body,
+			MIMEType:   mimeType,
+			ExternalID: strings.Trim(parsed.MessageID, "<>"),
+		},
+	}
+	if inReplyTo := strings.Trim(parsed.InReplyTo, "<>"); inReplyTo != "" {
+		parents, pErr := a.sess.getMessageMetadataPageLocked(opCtx, 0, 1, goproton.MessageFilter{ExternalID: inReplyTo})
+		if degErr := a.sess.DegradedErr(); degErr != nil {
+			return "", degErr
+		}
+		if pErr == nil && len(parents) > 0 {
+			draftReq.ParentID = parents[0].ID
+			draftReq.Action = goproton.ReplyAction
+		}
+	}
+
+	draft, err := a.sess.client.CreateDraft(opCtx, kr, draftReq)
+	if err := a.sess.checkResult(err, "CreateDraft"); err != nil {
+		return "", err
+	}
+	for _, att := range parsed.Attachments {
+		disp := goproton.AttachmentDisposition
+		if att.Inline {
+			disp = goproton.InlineDisposition
+		}
+		_, err := a.sess.client.UploadAttachment(opCtx, kr, goproton.CreateAttachmentReq{
+			MessageID:   draft.ID,
+			Filename:    att.Filename,
+			MIMEType:    rfc822.MIMEType(att.MIMEType),
+			Disposition: disp,
+			ContentID:   att.ContentID,
+			Body:        att.Data,
+		})
+		if err := a.sess.checkResult(err, "UploadAttachment"); err != nil {
+			_ = a.sess.client.DeleteMessage(opCtx, draft.ID)
+			return "", err
+		}
+	}
+	return draft.ID, nil
+}
+
+func (a *AccountAdapter) importFlagsForMessage(labelID string, raw []byte) goproton.MessageFlag {
+	switch labelID {
+	case bridge.LabelSent:
+		return goproton.MessageFlagSent
+	case bridge.LabelInbox:
+		return goproton.MessageFlagReceived
+	default:
+		if a.isOwnSenderHeader(raw) {
+			return goproton.MessageFlagSent
+		}
+		return goproton.MessageFlagReceived
+	}
+}
+
+func (a *AccountAdapter) isOwnSenderHeader(raw []byte) bool {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return false
+	}
+	fromList, err := msg.Header.AddressList("From")
+	if err != nil || len(fromList) == 0 {
+		return false
+	}
+	fromEmail := strings.TrimSpace(fromList[0].Address)
+	for _, addr := range a.sess.Addresses() {
+		if strings.EqualFold(strings.TrimSpace(addr.Email), fromEmail) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *AccountAdapter) LatestEventID(ctx context.Context) (string, error) {
@@ -304,7 +437,8 @@ func (a *AccountAdapter) EventsSince(ctx context.Context, eventID string) (bridg
 		More:        more,
 	}
 
-	// Track the last event per message ID so superseded partial updates are not refetched.
+	// Track the last event per message ID so superseded partial updates are not refetched,
+	// while preserving ContentChanged if an earlier EventUpdate is followed by EventUpdateFlags.
 	type rawMsgEv struct {
 		id     string
 		action bridge.EventAction
@@ -312,6 +446,7 @@ func (a *AccountAdapter) EventsSince(ctx context.Context, eventID string) (bridg
 	}
 	var rawEvents []rawMsgEv
 	lastIdx := make(map[string]int)
+	contentChangedByID := make(map[string]bool)
 	for _, e := range evts {
 		if e.EventID != "" {
 			batch.NextEventID = e.EventID
@@ -325,10 +460,19 @@ func (a *AccountAdapter) EventsSince(ctx context.Context, eventID string) (bridg
 			switch m.Action {
 			case goproton.EventDelete:
 				r.action = bridge.EventDelete
+				contentChangedByID[m.ID] = false
 			case goproton.EventCreate:
 				r.action = bridge.EventCreate
 				meta := convertMetadata(m.Message)
 				r.meta = &meta
+				contentChangedByID[m.ID] = false
+			case goproton.EventUpdate:
+				r.action = bridge.EventUpdate
+				contentChangedByID[m.ID] = true
+				meta := convertMetadata(m.Message)
+				if meta.ID != "" && len(meta.LabelIDs) > 0 {
+					r.meta = &meta
+				}
 			default:
 				r.action = bridge.EventUpdate
 				meta := convertMetadata(m.Message)
@@ -352,7 +496,12 @@ func (a *AccountAdapter) EventsSince(ctx context.Context, eventID string) (bridg
 		if lastIdx[r.id] != idx {
 			continue
 		}
-		ev := bridge.MessageEvent{ID: r.id, Action: r.action, Meta: r.meta}
+		ev := bridge.MessageEvent{
+			ID:             r.id,
+			Action:         r.action,
+			Meta:           r.meta,
+			ContentChanged: r.action == bridge.EventUpdate && contentChangedByID[r.id],
+		}
 		if ev.Action == bridge.EventUpdate && ev.Meta == nil {
 			if deleted[r.id] {
 				ev.Action = bridge.EventDelete

@@ -27,9 +27,11 @@ var (
 	ErrNotImplemented    = errors.New("not implemented")
 	ErrUnauthorized      = errors.New("invalid username or password")
 	ErrAccountClosed     = errors.New("account closed")
-	ErrInvalidMessage    = errors.New("invalid outgoing message")
-	ErrDeliveryUncertain = errors.New("delivery status uncertain; check Sent before retrying")
-	ErrMessageTooLarge   = errors.New("message or attachment exceeds max size cap")
+	ErrInvalidMessage     = errors.New("invalid outgoing message")
+	ErrDeliveryUncertain  = errors.New("delivery status uncertain; check Sent before retrying")
+	ErrMessageTooLarge    = errors.New("message or attachment exceeds max size cap")
+	ErrAccountAlreadyOpen = errors.New("proton account already open under another login name")
+	ErrEventsIncomplete   = errors.New("event stream did not drain completely")
 )
 
 type Address struct {
@@ -62,7 +64,11 @@ func SystemFolders() []Folder {
 }
 
 func IsPermanentDeleteLabel(labelID string) bool {
-	return labelID == LabelTrash || labelID == LabelSpam || labelID == LabelDrafts
+	return labelID == LabelTrash || labelID == LabelDrafts
+}
+
+func IsVirtualAllMailLabel(labelID string) bool {
+	return labelID == LabelAllMail || labelID == LabelAllDrafts || labelID == LabelAllSent
 }
 
 type MessageAddress struct {
@@ -128,9 +134,10 @@ const (
 )
 
 type MessageEvent struct {
-	ID     string
-	Action EventAction
-	Meta   *MessageMeta // nil for EventDelete; may be nil if partial update requires refetch
+	ID             string
+	Action         EventAction
+	Meta           *MessageMeta // nil for EventDelete; may be nil if partial update requires refetch
+	ContentChanged bool         // true for Proton EventUpdate (body/headers/attachments changed), false for EventUpdateFlags
 }
 
 type EventBatch struct {
@@ -212,6 +219,7 @@ type Account interface {
 	Addresses(ctx context.Context) ([]Address, error)
 	Folders(ctx context.Context) ([]Folder, error)
 	ListMetadataPage(ctx context.Context, labelID string, page, pageSize int) (total int, msgs []MessageMeta, err error)
+	GetMessagesMetadata(ctx context.Context, msgIDs []string) ([]MessageMeta, error)
 	FetchMessage(ctx context.Context, msgID string) (*MessageContent, error)
 	FetchAttachment(ctx context.Context, msgID, addrID string, att AttachmentInfo) ([]byte, error)
 
